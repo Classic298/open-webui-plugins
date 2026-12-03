@@ -729,6 +729,10 @@ LOADER_SCRIPT = r"""
       }
       return;
     }
+    var input = CFG.position === 'top' && document.getElementById('message-input-container');
+    var inputColumn = input && input.closest('.mx-auto');
+    // Widescreen widens the input's column, so the top banners follow it.
+    if (inputColumn) root.style.maxWidth = inputColumn.classList.contains('max-w-full') ? 'none' : '';
     var misplaced = root.parentNode !== target.parent || (target.before && root.nextSibling !== target.before);
     if (misplaced) target.parent.insertBefore(root, target.before);
   }
