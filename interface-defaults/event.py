@@ -54,10 +54,10 @@ TRIGGERS = ("apply_defaults_to_all_users", "reset_all_users_to_factory")
 NON_UI = TRIGGERS + ("bulk_users_per_second",)
 
 # Every settings.ui path the native Default Interface Settings editor renders.
-# A factory reset clears exactly these (plus EXTRA_PATHS below). settings.ui also
-# holds a user's advanced model parameters, direct connections, tool servers,
-# terminal servers, pinned models and default model, which are not interface
-# options and are never touched.
+# A factory reset clears exactly these (plus EXTRA_PATHS and RESET_ONLY_PATHS
+# below). settings.ui also holds a user's advanced model parameters, direct
+# connections, tool servers, terminal servers, pinned models and default model,
+# which are not interface options and are never touched.
 NATIVE_INTERFACE_PATHS = (
     ("autoFollowUps",),
     ("autoTags",),
@@ -67,6 +67,7 @@ NATIVE_INTERFACE_PATHS = (
     ("chatFadeStreamingText",),
     ("chatHoverPreview",),
     ("collapseCodeBlocks",),
+    ("collapseIntermediateSteps",),
     ("copyFormatted",),
     ("ctrlEnterToSend",),
     ("defaultUploadContext",),
@@ -91,6 +92,8 @@ NATIVE_INTERFACE_PATHS = (
     ("keepFollowUpPrompts",),
     ("landingPageMode",),
     ("largeTextAsFile",),
+    ("machineFileDisplay",),
+    ("machinePreviewAllowSameOrigin",),
     ("promptAutocomplete",),
     ("regenerateMenu",),
     ("renderMarkdownInAssistantMessages",),
@@ -106,6 +109,7 @@ NATIVE_INTERFACE_PATHS = (
     ("showFilesOnTerminalSelect",),
     ("showFloatingActionButtons",),
     ("showFormattingToolbar",),
+    ("showInputSelections",),
     ("showUpdateToast",),
     ("showUsername",),
     ("splitLargeChunks",),
@@ -140,6 +144,13 @@ EXTRA_PATHS = {
     "speech_playback_speed": ("audio", "tts", "playbackRate"),
     "allow_non_local_voices": ("audio", "tts", "nonLocalVoices"),
 }
+
+RESET_ONLY_PATHS = (
+    ("notificationSoundType",),
+    ("audio", "tts", "engine"),
+    ("audio", "tts", "engineConfig"),
+    ("audio", "tts", "defaultVoice"),
+)
 
 USER_CHUNK = 100
 
@@ -284,7 +295,8 @@ class Event:
                 "**Deletes every interface setting from every user, and it ignores "
                 "your configuration.** Every setting the admin page lists, plus the "
                 "extra ones below, is removed from each user, including the ones you "
-                "never configured.\n\n"
+                "never configured. So are the notification sound style and the "
+                "text-to-speech engine.\n\n"
                 "Nothing is written in its place. **Users end up owning no interface "
                 "settings at all**, so they fall back to whatever you set in "
                 f"{ADMIN_LINK}, and to Open WebUI's built-ins everywhere you set "
@@ -616,7 +628,9 @@ class Event:
 
         if do_reset:
             mask = _mask_from_paths(
-                list(NATIVE_INTERFACE_PATHS) + list(EXTRA_PATHS.values())
+                list(NATIVE_INTERFACE_PATHS)
+                + list(EXTRA_PATHS.values())
+                + list(RESET_ONLY_PATHS)
             )
             _spawn(self._bulk(mask, rate, "factory reset", write=False))
             return
