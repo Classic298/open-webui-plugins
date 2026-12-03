@@ -7464,7 +7464,14 @@ class Event:
         cooldown_minutes = int(v["event_recheck_minutes"] or 0)
         cooldown = max(60, cooldown_minutes * 60)
 
-        if name in ("chat.created", "chat.deleted", "chat.deleted_all", "message.created"):
+        # chat.deleted_all, auth.login, file.deleted_all: old names up to Open WebUI 0.13.5, remove them in a future version.
+        if name in (
+            "chat.created",
+            "chat.deleted",
+            "chat.all_deleted",
+            "chat.deleted_all",
+            "message.created",
+        ):
             if (
                 cooldown_minutes > 0
                 and (
@@ -7475,7 +7482,7 @@ class Event:
             ):
                 _spawn_targeted_pass(v, "chats", lambda: _pass_chats(v))
 
-        elif name in ("auth.login", "user.created"):
+        elif name in ("auth.logged_in", "auth.login", "user.created"):
             if (
                 cooldown_minutes > 0
                 and _days(v["inactive_user_days"]) is not None
@@ -7483,7 +7490,12 @@ class Event:
             ):
                 _spawn_targeted_pass(v, "users", lambda: _pass_users(v))
 
-        elif name in ("user.deleted", "knowledge.deleted", "file.deleted_all"):
+        elif name in (
+            "user.deleted",
+            "knowledge.deleted",
+            "file.all_deleted",
+            "file.deleted_all",
+        ):
             if event.get("source") != "prune" and _claim_full_sweep(v):
                 _spawn(
                     "full",
