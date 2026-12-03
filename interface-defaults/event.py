@@ -3,7 +3,7 @@ title: Interface Defaults
 author: Classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
-version: 1.4.1
+version: 1.4.2
 required_open_webui_version: 0.11.3
 description: Companion to Admin Panel → Settings → General → Default Interface Settings. Adds the two things that page has no button for - force every existing user onto the configured defaults, and factory-reset the whole instance - plus defaults for the user settings that page does not reach (notifications, keyboard shortcuts, memory, personal system prompt, speech/voice).
 """
@@ -504,17 +504,22 @@ class Event:
             after = ids[-1]
 
     async def _clear_user(self, user_id: str, mask: dict) -> bool:
-        from open_webui.models.users import Users
+        from open_webui.internal.db import get_async_db_context
+        from open_webui.models.users import User
 
-        user = await Users.get_user_by_id(user_id)
-        if not user:
-            return False
-        settings = user.settings.model_dump() if user.settings else {}
-        ui = settings.get("ui") or {}
-        stripped = _subtract(ui, mask)
-        if stripped == ui:
-            return False  # nothing of ours present: skip the write and its race window
-        await Users.update_user_settings_by_id(user_id, {"ui": stripped})
+        # Written directly: Users.update_user_settings_by_id keeps ui keys left out.
+        async with get_async_db_context() as db:
+            user = await db.get(User, user_id)
+            if not user:
+                return False
+            settings = user.settings or {}
+            ui = settings.get("ui") or {}
+            stripped = _subtract(ui, mask)
+            # nothing of ours present: skip the write and its race window
+            if stripped == ui:
+                return False
+            user.settings = {**settings, "ui": stripped}
+            await db.commit()
         return True
 
     async def _write_user(self, user_id: str, defaults: dict) -> bool:
