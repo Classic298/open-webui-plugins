@@ -202,6 +202,7 @@ class PrunePreviewResult(BaseModel):
     orphaned_notes: int = 0
     orphaned_skills: int = 0
     orphaned_folders: int = 0
+    folder_memories: int = 0
     orphaned_uploads: int = 0
     orphaned_vector_collections: int = 0
     orphaned_kb_metadata: int = 0
@@ -231,6 +232,7 @@ class PrunePreviewResult(BaseModel):
             + self.orphaned_notes
             + self.orphaned_skills
             + self.orphaned_folders
+            + self.folder_memories
             + self.orphaned_uploads
             + self.orphaned_vector_collections
             + self.orphaned_kb_metadata
@@ -281,6 +283,7 @@ class PrunePreviewResult(BaseModel):
             },
             "Organization": {
                 "Orphaned folders": self.orphaned_folders,
+                "Memories in deleted folders": self.folder_memories,
             },
             "Storage": {
                 "Orphaned vector collections": self.orphaned_vector_collections,
@@ -809,6 +812,16 @@ class VectorDatabaseCleaner(ABC):
         if deleted:
             log.info(f"Deleted {deleted} orphaned memories")
         return deleted
+
+    def delete_memories(self, uid: str, memory_ids: list[str]) -> None:
+        """Remove specific memories from one user's memory collection."""
+        client = getattr(self, "vector_db_client", None)
+        if client is None:
+            return
+        try:
+            client.delete(collection_name=f"user-memory-{uid}", ids=memory_ids)
+        except Exception as e:
+            log.debug(f"Failed to delete memories for {uid}: {e}")
 
 
 class ChromaDatabaseCleaner(VectorDatabaseCleaner):
@@ -3709,6 +3722,7 @@ async def count_orphaned_records(
         "automation_runs": 0,
         "channels": 0,
         "channel_messages": 0,
+        "folder_memories": 0,
     }
 
     try:
@@ -3806,6 +3820,7 @@ async def count_orphaned_records(
             if form_data.delete_orphaned_folders:
                 _shared_exempt["folders"] = preserved_folder_ids
 
+            orphan_folder_ids = set()
             for key, table_cls, user_id_col, enabled in _table_flag_map:
                 if enabled:
                     # Stream and filter in Python, matching execution exactly:
@@ -3828,7 +3843,32 @@ async def count_orphaned_records(
                             and str(_rid) not in exempt_ids
                         ):
                             n += 1
+                            if key == "folders":
+                                orphan_folder_ids.add(str(_rid))
                     counts[key] = n
+
+            # Execute deletes the memories filed in these folders with them
+            if orphan_folder_ids and hasattr(Memories, "delete_memories_by_folder_ids"):
+                _prog_stage(
+                    "Counting memories in deleted folders",
+                    await _count_rows(
+                        db, Memory, filter_clause=Memory.folder_id.isnot(None)
+                    ),
+                )
+                async for _mid, mem_uid, folder_id in stream_rows(
+                    db,
+                    Memory.id,
+                    Memory.user_id,
+                    Memory.folder_id,
+                    filter_clause=Memory.folder_id.isnot(None),
+                ):
+                    _prog_tick()
+                    counted_as_orphaned = (
+                        form_data.delete_orphaned_memories
+                        and str(mem_uid) not in active_user_ids
+                    )
+                    if str(folder_id) in orphan_folder_ids and not counted_as_orphaned:
+                        counts["folder_memories"] += 1
 
             # Count orphaned chat_messages (chat_id references a chat that no longer exists)
             if form_data.delete_orphaned_chat_messages:
@@ -5818,6 +5858,7 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                 orphaned_notes=orphaned_counts["notes"],
                 orphaned_skills=orphaned_counts["skills"],
                 orphaned_folders=orphaned_counts["folders"],
+                folder_memories=orphaned_counts["folder_memories"],
                 orphaned_uploads=orphaned_uploads,
                 orphaned_vector_collections=orphaned_vector_collections,
                 orphaned_kb_metadata=orphaned_kb_metadata,
@@ -6175,6 +6216,7 @@ async def run_prune(form_data: PruneDataForm) -> dict:
 
         if form_data.delete_orphaned_folders:
             folders_deleted = 0
+            deleted_folder_ids = []
             _prog_stage("Deleting orphaned folders")
             async with get_async_db() as db:
                 for folder in await get_all_folders(db=db):
@@ -6196,9 +6238,35 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                                 )
                             )
                         folders_deleted += 1
+                        deleted_folder_ids.append(folder.id)
                         deleted_others += 1
                         await db.commit()
                         await _pace()
+            if deleted_folder_ids and hasattr(
+                Memories, "delete_memories_by_folder_ids"
+            ):
+                _prog_stage(
+                    "Deleting memories in deleted folders", len(deleted_folder_ids)
+                )
+                folder_memories_deleted = 0
+                batch_size = 500
+                for i in range(0, len(deleted_folder_ids), batch_size):
+                    batch = deleted_folder_ids[i : i + batch_size]
+                    batch_deleted = 0
+                    for memory_user_id, memory_ids in (
+                        await Memories.delete_memories_by_folder_ids(batch)
+                    ).items():
+                        await asyncio.to_thread(
+                            vector_cleaner.delete_memories, memory_user_id, memory_ids
+                        )
+                        batch_deleted += len(memory_ids)
+                    folder_memories_deleted += batch_deleted
+                    _prog_tick(len(batch))
+                    await _pace(batch_deleted)
+                if folder_memories_deleted > 0:
+                    log.info(
+                        f"Deleted {folder_memories_deleted} memories in deleted folders"
+                    )
             if folders_deleted > 0:
                 log.info(f"Deleted {folders_deleted} orphaned folders")
         else:
@@ -7367,7 +7435,7 @@ class Event:
         )
         delete_orphaned_folders: bool = Field(
             default=True,
-            description="Delete folders that belonged to deleted users, except those below a folder a living user owns.",
+            description="Delete folders that belonged to deleted users, with the memories filed in them, except those below a folder a living user owns.",
         )
         exempt_shared_orphaned_folders: bool = Field(
             default=True,
@@ -7881,7 +7949,7 @@ const SECTIONS = [
    desc:'Notes others can still read stay.',
    tip:{keeps:'Kept when shared directly with a living user, an existing group or everyone.',deletes:'With this off, a note shared directly is deleted even while others still read it. Notes inside a kept folder stay either way.'}},
   {k:'delete_orphaned_folders',t:'chk',def:true,label:'Folders of deleted users',desc:'Chat folders whose owner account no longer exists.',
-   tip:{deletes:'Chat folders whose owner account no longer exists.',keeps:'Folders below a folder a living user owns, and shared ones while the toggle below is on.'}},
+   tip:{deletes:'Chat folders whose owner account no longer exists, and the memories filed in them.',keeps:'Folders below a folder a living user owns, and shared ones while the toggle below is on.'}},
   {k:'exempt_shared_orphaned_folders',t:'chk',def:true,parent:'delete_orphaned_folders',label:'↳ Keep shared ones',
    desc:'Shared folders stay, with their subfolders and the notes inside.',
    tip:{keeps:'Kept, subfolders included, when a living user, an existing group or a public grant can still access them, and so are deleted users’ notes inside them.',deletes:'With this off, they are deleted even while others still use them, and deleted users’ notes inside them are no longer kept.'}},
@@ -8176,7 +8244,7 @@ const SUMMARY_KEYS={
   'Orphaned file records':'orphaned_files','Orphaned upload files':'orphaned_uploads','Orphaned tools':'orphaned_tools',
   'Orphaned functions':'orphaned_functions','Orphaned prompts':'orphaned_prompts','Orphaned knowledge bases':'orphaned_knowledge_bases',
   'Old knowledge bases (age-based)':'old_knowledge_bases','Orphaned models':'orphaned_models','Orphaned notes':'orphaned_notes',
-  'Orphaned skills':'orphaned_skills','Orphaned folders':'orphaned_folders','Orphaned vector collections':'orphaned_vector_collections',
+  'Orphaned skills':'orphaned_skills','Orphaned folders':'orphaned_folders','Memories in deleted folders':'folder_memories','Orphaned vector collections':'orphaned_vector_collections',
   'Orphaned KB metadata embeddings':'orphaned_kb_metadata','Files with stale knowledge base embeddings':'stale_kb_files','Orphaned memories':'orphaned_memories','Old audio cache files':'audio_cache_files'
 };
 let previewRunId=null;
