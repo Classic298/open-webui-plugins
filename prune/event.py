@@ -2924,6 +2924,10 @@ try:
     from open_webui.models.access_grants import AccessGrant
 except ImportError:
     AccessGrant = None
+try:
+    from open_webui.models.folder_views import FolderViewState
+except ImportError:
+    FolderViewState = None
 
 try:
     from open_webui.retrieval.vector.factory import VECTOR_DB_CLIENT, VECTOR_DB
@@ -6237,6 +6241,12 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                                         AccessGrant.resource_type == "folder",
                                         AccessGrant.resource_id == folder.id,
                                     )
+                                )
+                            )
+                        if FolderViewState is not None:
+                            await db.execute(
+                                delete(FolderViewState).where(
+                                    FolderViewState.folder_id == folder.id
                                 )
                             )
                         folders_deleted += 1
