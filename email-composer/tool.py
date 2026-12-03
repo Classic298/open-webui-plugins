@@ -210,13 +210,21 @@ body{background:var(--bg);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI
 </style>
 <script>
 (function(){
+  var parentRoot=null;
   function applyTheme(isDark){
     document.documentElement.setAttribute('data-theme',isDark?'dark':'light');
+    if(!parentRoot)return;
+    var styles=getComputedStyle(parentRoot);
+    function hostColor(light,dark){return styles.getPropertyValue('--color-base-'+(isDark?dark:light)).trim()}
+    var palette={'--card':hostColor(0,900),'--border':hostColor(100,800),'--border-light':hostColor(100,850),'--text':hostColor(900,100),
+      '--text2':hostColor(600,400),'--text3':hostColor(400,600),'--chip-bg':hostColor(100,800),'--chip-text':hostColor(700,200),'--chip-x':hostColor(400,600),
+      '--badge-low-bg':hostColor(50,850),'--badge-low-text':hostColor(400,600),'--badge-low-border':hostColor(100,800)};
+    for(var name in palette)document.documentElement.style.setProperty(name,palette[name]);
   }
   try{
-    var parentRoot=parent.document.documentElement;
+    parentRoot=parent.document.documentElement;
     applyTheme(parentRoot.classList.contains('dark'));
-    new MutationObserver(function(){applyTheme(parentRoot.classList.contains('dark'))}).observe(parentRoot,{attributes:true,attributeFilter:['class']});
+    new MutationObserver(function(){applyTheme(parentRoot.classList.contains('dark'))}).observe(parentRoot,{attributes:true,attributeFilter:['class','style']});
   }catch(e){
     // No same-origin access, fall back to OS preference
     var mediaQuery=window.matchMedia('(prefers-color-scheme: dark)');
