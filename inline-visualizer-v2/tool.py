@@ -3,7 +3,7 @@ title: Inline Visualizer
 author: Classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
-version: 2.2.4
+version: 2.2.5
 required_open_webui_version: 0.10.2
 description: Renders interactive HTML/SVG visualizations inline in chat. Requires "iframe Sandbox Allow Same Origin" to be enabled in Open WebUI Settings -> Preferences (Settings -> Interface on Open WebUI 0.13.5 and older). For design instructions, the model should call view_skill("visualize").
 """
@@ -15,7 +15,7 @@ from typing import Literal
 # Build marker embedded into the rendered iframe so the running
 # version can be verified at runtime (search DevTools for
 # `data-iv-build` on <html>).  Keep in sync with the frontmatter version.
-_IV_BUILD = "2.2.4"
+_IV_BUILD = "2.2.5"
 
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
