@@ -43,7 +43,7 @@ As you can see, each query token attends to all key tokens simultaneously.
 - Emit **exactly ONE** @@@VIZ-START … @@@VIZ-END pair per tool call. For multiple visualizations, call the tool multiple times.
 - Structure the content as always: <style> first → visible content → <script> last.
 - Do NOT describe the HTML source in prose — users don't see it. Describe what the visualization **shows**.
-- Requires **iframe Sandbox Allow Same Origin** in Open WebUI Settings → Interface. If disabled, the wrapper shows a notice — and the user won't see the visualization itself, just the notice.
+- Requires **iframe Sandbox Allow Same Origin** in Open WebUI Settings → Preferences (Settings → Interface on Open WebUI 0.13.5 and older). If disabled, the wrapper shows a notice — and the user won't see the visualization itself, just the notice.
 - Any <script> you include runs **once**, **after** the full block has streamed in.
 
 ## What's auto-injected

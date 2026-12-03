@@ -32,10 +32,10 @@ Plugins that add JavaScript or CSS to every Open WebUI page can use the [Shared 
 |------|-------------|-----------------|
 | **Tools** | Give your model new capabilities it can call (web search, APIs, rendering) | Workspace → Tools |
 | **Skills** | Structured instructions that teach a model how to do specified tasks or workflows | Workspace → Skills |
-| **Filters** | Transform messages before they reach the model or before they're shown to you | Admin Panel → Functions |
-| **Pipes** | Custom model endpoints. Proxy, merge, or create entirely new model behaviors | Admin Panel → Functions |
-| **Actions** | Buttons that appear below messages for quick actions | Admin Panel → Functions |
-| **Events** | React to system events as they fire (user signup, valve updates, lifecycle hooks). Can also register routes and serve standalone pages. | Admin Panel → Functions |
+| **Filters** | Transform messages before they reach the model or before they're shown to you | Settings → Functions (Admin Panel → Functions on 0.13.5 and older) |
+| **Pipes** | Custom model endpoints. Proxy, merge, or create entirely new model behaviors | Settings → Functions (Admin Panel → Functions on 0.13.5 and older) |
+| **Actions** | Buttons that appear below messages for quick actions | Settings → Functions (Admin Panel → Functions on 0.13.5 and older) |
+| **Events** | React to system events as they fire (user signup, valve updates, lifecycle hooks). Can also register routes and serve standalone pages. | Settings → Functions (Admin Panel → Functions on 0.13.5 and older) |
 
 ---
 

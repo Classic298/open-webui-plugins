@@ -73,12 +73,12 @@ The manual page and the automatic passes share the exact same deletion engine �
 
 | File | Type | Install location |
 |------|------|-----------------|
-| `event.py` | Event | Admin Panel → Functions |
+| `event.py` | Event | Settings → Functions (Admin Panel → Functions on 0.13.5 and older) |
 
 ## Setup
 
 1. Copy the contents of `event.py`.
-2. In Open WebUI, go to **Admin Panel → Functions → +** (Import/Create).
+2. In Open WebUI, go to **Settings → Functions → +** (**Admin Panel → Functions** on Open WebUI 0.13.5 and older).
 3. Paste the code and click **Save**.
 4. **Enable** the function.
 5. Open **`/prune`** in your browser and use **Preview** to rehearse: configure the rules you're considering and see the exact per-category counts of what they would delete. Preview is always safe.

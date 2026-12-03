@@ -5,7 +5,7 @@ author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
 version: 1.4.2
 required_open_webui_version: 0.11.3
-description: Companion to Admin Panel → Settings → General → Default Interface Settings. Adds the two things that page has no button for - force every existing user onto the configured defaults, and factory-reset the whole instance - plus defaults for the user settings that page does not reach (notifications, keyboard shortcuts, memory, personal system prompt, speech/voice).
+description: Companion to Open WebUI's Default Interface Settings page. Adds the two things that page has no button for - force every existing user onto the configured defaults, and factory-reset the whole instance - plus defaults for the user settings that page does not reach (notifications, keyboard shortcuts, memory, personal system prompt, speech/voice).
 """
 
 import asyncio
@@ -45,9 +45,12 @@ OWNED_CONFIG_KEY = "ui.interface_defaults_managed_paths"
 # Valve descriptions are rendered as markdown, so this becomes a real link.
 # Absolute when WEBUI_URL is set, so it still points somewhere useful when Open
 # WebUI is served under a reverse-proxy sub-path.
-ADMIN_PAGE = (os.environ.get("WEBUI_URL") or "").rstrip("/") + "/admin/settings/general"
+ADMIN_PAGE = (os.environ.get("WEBUI_URL") or "").rstrip(
+    "/"
+) + "/admin/settings/interface"
 ADMIN_LINK = (
-    f"[Admin Panel → Settings → General → Default Interface Settings]({ADMIN_PAGE})"
+    f"[Settings → Interface → Default Interface Settings]({ADMIN_PAGE}) "
+    "(Admin Panel → Settings → General on Open WebUI 0.13.5 and older)"
 )
 
 TRIGGERS = ("apply_defaults_to_all_users", "reset_all_users_to_factory")
@@ -356,7 +359,7 @@ class Event:
         keyboard_shortcuts: bool = Field(
             default=True,
             title="Keyboard Shortcuts",
-            description="`Settings → Keyboard shortcuts`. Enable shortcuts and the hotkey hints shown in the UI.",
+            description="`Settings → Keyboard`. Enable shortcuts and the hotkey hints shown in the UI.",
         )
         memory: bool = Field(
             default=False,
@@ -367,7 +370,8 @@ class Event:
             default="",
             title="System Prompt",
             description=(
-                "`Settings → General`. The personal system prompt every user starts "
+                "`Settings → Profile → Advanced` (`Settings → General` on Open WebUI "
+                "0.13.5 and older). The personal system prompt every user starts "
                 "with. This is the *user-level* prompt, so a model's own system prompt "
                 "still applies on top of it.\n\n"
                 "---\n\n"
@@ -394,7 +398,7 @@ class Event:
         speech_to_text_engine: Literal["", "web"] = Field(
             default="",
             title="Speech-to-Text Engine",
-            description="`Settings → Audio`. Blank uses the engine configured in `Admin Panel → Settings → Audio`. `web` uses the browser's own recognition.",
+            description="`Settings → Audio`. Blank uses the engine set in the admin `Audio` settings. `web` uses the browser's own recognition.",
         )
         speech_to_text_language: str = Field(
             default="",

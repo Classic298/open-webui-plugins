@@ -35,7 +35,7 @@
 | File | Type | Install location |
 |------|------|-----------------|
 | `tool.py` | Tool | Workspace → Tools |
-| `SKILL.md` | Skill | Workspace → Knowledge → Create Skill (name it **`visualize`**) |
+| `SKILL.md` | Skill | Workspace → Skills (name it **`visualize`**) |
 
 The **tool** mounts the visualization frame and renders what the model writes. The **skill** teaches the model how to write it: the protocol, colors, patterns and libraries.
 
@@ -49,13 +49,13 @@ The **tool** mounts the visualization frame and renders what the model writes. T
 ### 1. Install the tool
 
 1. Copy the contents of `tool.py`
-2. In Open WebUI: **Workspace → Tools → + Create New**
+2. In Open WebUI: **Workspace → Tools → +** (**Create** on Open WebUI 0.13.5 and older)
 3. Paste and **Save**
 
 ### 2. Install the skill
 
 1. Copy the contents of `SKILL.md`
-2. In Open WebUI: **Workspace → Knowledge → Create Skill**
+2. In Open WebUI: **Workspace → Skills → +** (**Create** on Open WebUI 0.13.5 and older)
 3. Name it **`visualize`** (the tool loads the skill by this name)
 4. Paste and **Save**
 
@@ -64,7 +64,7 @@ The **tool** mounts the visualization frame and renders what the model writes. T
 
 ### 3. Raise "Skill Read Limit"
 
-1. **Admin Settings → General → Skill Read Limit** → set to `50000` or higher
+1. **Settings → Features → Skill Read Limit** (**Admin Panel → Settings → General** on Open WebUI 0.13.5 and older) → set to `50000` or higher
 2. Save
 
 By default, the "Skill Read Limit" is set to only 20000 chars, which prevents the model from seeing the full content of the skill.
@@ -72,7 +72,7 @@ The model would then either read only part of the skill and attempt to build the
 
 ### 3. Enable same-origin access (required)
 
-1. **User Settings → Interface**
+1. **Settings → Preferences** (**Settings → Interface** on Open WebUI 0.13.5 and older)
 2. Enable **iframe Sandbox Allow Same Origin**
 
 > [!IMPORTANT]
@@ -233,7 +233,7 @@ A visualization downloaded as HTML loads these self-hosted libraries from the Op
 <details>
 <summary><b>"Streaming visualization unavailable" notice</b></summary>
 
-Same-origin access is off. Enable **User Settings → Interface → iframe Sandbox Allow Same Origin**.
+Same-origin access is off. Enable **iframe Sandbox Allow Same Origin** in **Settings → Preferences** (**Settings → Interface** on Open WebUI 0.13.5 and older).
 </details>
 
 <details>

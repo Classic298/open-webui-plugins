@@ -4,7 +4,7 @@ author: Classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
 version: 1.1.2
-description: Renders composed emails as interactive Rich UI cards with rich text editing, markdown auto-conversion, To/CC/BCC chips, priority badges, copy, download .eml, mailto, autosave, and word count. Requires 'iframe Sandbox Allow Same Origin' in Settings > Interface for autosave and for matching the Open WebUI theme (all other features work without it). Note: mailto is plain text only and may truncate long emails; use Download .eml for formatted or long emails.
+description: Renders composed emails as interactive Rich UI cards with rich text editing, markdown auto-conversion, To/CC/BCC chips, priority badges, copy, download .eml, mailto, autosave, and word count. Requires 'iframe Sandbox Allow Same Origin' in Settings > Preferences (Settings > Interface on Open WebUI 0.13.5 and older) for autosave and for matching the Open WebUI theme (all other features work without it). Note: mailto is plain text only and may truncate long emails; use Download .eml for formatted or long emails.
 """
 
 import json
