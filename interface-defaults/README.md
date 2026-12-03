@@ -2,7 +2,7 @@
 
 <img width="6400" height="1600" alt="banner-interface-defaults" src="https://github.com/user-attachments/assets/f76ab3d6-8d4b-4872-8ba5-29c8c024d970" />
 
-Open WebUI 0.11.1 added **Admin Panel → Settings → General → Default Interface Settings**, which sets instance-wide defaults for everything in a user's Interface settings. This function is the companion to that page. It adds the two buttons the page does not have, and defaults for the user settings the page does not reach.
+Open WebUI 0.11.1 added **Default Interface Settings** (**Settings → Interface**, or **Admin Panel → Settings → General** on Open WebUI 0.13.5 and older), which sets instance-wide defaults for everything in a user's interface settings. This function is the companion to that page. It adds the two buttons the page does not have, and defaults for the user settings the page does not reach.
 
 > [!IMPORTANT]
 > Requires Open WebUI **0.11.1 or newer**. On 0.11.0 and older the native defaults page does not exist and this function has nothing to work with.
@@ -14,7 +14,7 @@ Open WebUI 0.11.1 added **Admin Panel → Settings → General → Default Inter
 
 ## ✨ What it adds
 
-- **Apply defaults to all existing users, overwriting them.** The native page only reaches a user for a setting they have never personally changed. Anyone who has ever opened their Interface settings has a stored value for every option, so they inherit nothing. This button writes every setting you configured into every existing user, replacing the choice they made for it. Settings you have not configured are left alone.
+- **Apply defaults to all existing users, overwriting them.** The native page only reaches a user for a setting they have never personally changed. Anyone who has ever opened their interface settings has a stored value for every option, so they inherit nothing. This button writes every setting you configured into every existing user, replacing the choice they made for it. Settings you have not configured are left alone.
 - **Reset all users to factory.** Clears every interface setting from every user, including options you never configured, so the instance falls back to Open WebUI's built-ins.
 - **Defaults for settings the native page does not cover.** Notifications, keyboard shortcuts, memory, the personal system prompt, and the whole speech/voice block. These are written into the same config row the native page uses, so they behave exactly like the native defaults: applied live, inherited by new accounts, overridable per user.
 
@@ -34,16 +34,16 @@ Open WebUI keeps instance defaults in one config row (`ui.default_interface_sett
 
 | File | Type | Install location |
 |------|------|-----------------|
-| `event.py` | Event | Admin Panel → Functions |
+| `event.py` | Event | Settings → Functions (Admin Panel → Functions on 0.13.5 and older) |
 
 ## Setup
 
 <img width="3200" height="2300" alt="1" src="https://github.com/user-attachments/assets/81f59169-bef9-42df-b24c-7254130db3ea" />
 
 1. Copy the contents of `event.py`, or click **Get** on the Community page.
-2. In Open WebUI, go to **Admin Panel → Functions → +** (Import/Create).
+2. In Open WebUI, go to **Settings → Functions → +** (**Admin Panel → Functions** on Open WebUI 0.13.5 and older).
 3. Paste the code and click **Save**, then **Enable** the function.
-4. Configure your interface defaults on **Admin Panel → Settings → General → Default Interface Settings** as usual.
+4. Configure your interface defaults on **Settings → Interface → Default Interface Settings** (**Admin Panel → Settings → General** on Open WebUI 0.13.5 and older) as usual.
 5. Open this function's **Valves** for anything that page does not cover, and switch it from **Default** to **Custom**.
 6. Tick **Apply defaults to all existing users** and **Save** to bring everyone already on the instance onto those defaults.
 

@@ -3,8 +3,8 @@ title: Email Composer
 author: Classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
-version: 1.1.1
-description: Renders composed emails as interactive Rich UI cards with rich text editing, markdown auto-conversion, To/CC/BCC chips, priority badges, copy, download .eml, mailto, autosave, and word count. Requires 'Allow Iframe Same-Origin Access' in Settings > Interface for autosave (all other features work without it). Note: mailto is plain text only and may truncate long emails; use Download .eml for formatted or long emails.
+version: 1.1.2
+description: Renders composed emails as interactive Rich UI cards with rich text editing, markdown auto-conversion, To/CC/BCC chips, priority badges, copy, download .eml, mailto, autosave, and word count. Requires 'iframe Sandbox Allow Same Origin' in Settings > Preferences (Settings > Interface on Open WebUI 0.13.5 and older) for autosave and for matching the Open WebUI theme (all other features work without it). Note: mailto is plain text only and may truncate long emails; use Download .eml for formatted or long emails.
 """
 
 import json
@@ -110,8 +110,7 @@ EMAIL_CARD_HTML = r"""<!DOCTYPE html>
   --success: #22c55e;
   --toolbar-active: rgba(99,102,241,0.12);
 }
-@media(prefers-color-scheme:dark){
-:root {
+:root[data-theme="dark"] {
   --card: #1a1b26;
   --border: #2a2b3d;
   --border-light: #252636;
@@ -134,7 +133,7 @@ EMAIL_CARD_HTML = r"""<!DOCTYPE html>
   --badge-low-border: #2a2b3d;
   --success: #4ade80;
   --toolbar-active: rgba(129,140,248,0.15);
-}}
+}
 *{margin:0;padding:0;box-sizing:border-box}
 body{background:var(--bg);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',sans-serif;color:var(--text);line-height:1.5;padding:2px}
 
@@ -209,6 +208,31 @@ body{background:var(--bg);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI
 
 .hidden{display:none !important}
 </style>
+<script>
+(function(){
+  var parentRoot=null;
+  function applyTheme(isDark){
+    document.documentElement.setAttribute('data-theme',isDark?'dark':'light');
+    if(!parentRoot)return;
+    var styles=getComputedStyle(parentRoot);
+    function hostColor(light,dark){return styles.getPropertyValue('--color-base-'+(isDark?dark:light)).trim()}
+    var palette={'--card':hostColor(0,900),'--border':hostColor(100,800),'--border-light':hostColor(100,850),'--text':hostColor(900,100),
+      '--text2':hostColor(600,400),'--text3':hostColor(400,600),'--chip-bg':hostColor(100,800),'--chip-text':hostColor(700,200),'--chip-x':hostColor(400,600),
+      '--badge-low-bg':hostColor(50,850),'--badge-low-text':hostColor(400,600),'--badge-low-border':hostColor(100,800)};
+    for(var name in palette)document.documentElement.style.setProperty(name,palette[name]);
+  }
+  try{
+    parentRoot=parent.document.documentElement;
+    applyTheme(parentRoot.classList.contains('dark'));
+    new MutationObserver(function(){applyTheme(parentRoot.classList.contains('dark'))}).observe(parentRoot,{attributes:true,attributeFilter:['class','style']});
+  }catch(e){
+    // No same-origin access, fall back to OS preference
+    var mediaQuery=window.matchMedia('(prefers-color-scheme: dark)');
+    applyTheme(mediaQuery.matches);
+    mediaQuery.addEventListener('change',function(e){applyTheme(e.matches)});
+  }
+})();
+</script>
 </head>
 <body>
 <div class="card">

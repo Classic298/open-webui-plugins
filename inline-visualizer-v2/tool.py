@@ -3,9 +3,9 @@ title: Inline Visualizer
 author: Classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
-version: 2.2.4
+version: 2.2.5
 required_open_webui_version: 0.10.2
-description: Renders interactive HTML/SVG visualizations inline in chat. Requires "iframe Sandbox Allow Same Origin" to be enabled in Open WebUI Settings -> Interface. For design instructions, the model should call view_skill("visualize").
+description: Renders interactive HTML/SVG visualizations inline in chat. Requires "iframe Sandbox Allow Same Origin" to be enabled in Open WebUI Settings -> Preferences (Settings -> Interface on Open WebUI 0.13.5 and older). For design instructions, the model should call view_skill("visualize").
 """
 
 import re
@@ -15,7 +15,7 @@ from typing import Literal
 # Build marker embedded into the rendered iframe so the running
 # version can be verified at runtime (search DevTools for
 # `data-iv-build` on <html>).  Keep in sync with the frontmatter version.
-_IV_BUILD = "2.2.4"
+_IV_BUILD = "2.2.5"
 
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
@@ -1378,54 +1378,54 @@ var _ivScriptErrStr = {
 };
 
 var _ivErrBodyStr = {
-  en: 'Open User Settings \u2192 Interface, scroll down, and enable "Allow iframe same origin" to use streaming mode.',
-  de: 'Öffne Benutzereinstellungen \u2192 Oberfläche, scrolle nach unten und aktiviere „Allow iframe same origin" für den Streaming-Modus.',
-  cs: 'Otevřete Uživatelská nastavení \u2192 Rozhraní, sjeďte dolů a zapněte „Allow iframe same origin" pro režim streamování.',
-  hu: 'Nyissa meg a Felhasználói beállítások \u2192 Felület menüt, görgessen le, és kapcsolja be az „Allow iframe same origin" opciót a streamelési módhoz.',
-  hr: 'Otvorite Korisničke postavke \u2192 Sučelje, pomaknite se prema dolje i uključite „Allow iframe same origin" za streaming način.',
-  pl: 'Otwórz Ustawienia użytkownika \u2192 Interfejs, przewiń w dół i włącz „Allow iframe same origin" dla trybu strumieniowego.',
-  fr: 'Ouvrez Paramètres utilisateur \u2192 Interface, faites défiler vers le bas et activez « Allow iframe same origin » pour le mode streaming.',
-  nl: 'Open Gebruikersinstellingen \u2192 Interface, scrol omlaag en schakel "Allow iframe same origin" in voor streamingmodus.',
-  es: 'Abre Configuración de usuario \u2192 Interfaz, desplázate hacia abajo y activa "Allow iframe same origin" para el modo streaming.',
-  pt: 'Abra Configurações do usuário \u2192 Interface, role para baixo e ative "Allow iframe same origin" para o modo streaming.',
-  it: 'Apri Impostazioni utente \u2192 Interfaccia, scorri in basso e attiva "Allow iframe same origin" per la modalità streaming.',
-  ca: 'Obre Configuració d\u2019usuari \u2192 Interfície, desplaça\u2019t avall i activa "Allow iframe same origin" per al mode streaming.',
-  gl: 'Abre Configuración de usuario \u2192 Interface, desprázate cara abaixo e activa "Allow iframe same origin" para o modo streaming.',
-  eu: 'Ireki Erabiltzaile-ezarpenak \u2192 Interfazea, egin behera eta gaitu "Allow iframe same origin" streaming modua erabiltzeko.',
-  da: 'Åbn Brugerindstillinger \u2192 Grænseflade, rul ned, og aktivér "Allow iframe same origin" for streamingtilstand.',
-  sv: 'Öppna Användarinställningar \u2192 Gränssnitt, rulla ner och aktivera "Allow iframe same origin" för strömningsläge.',
-  no: 'Åpne Brukerinnstillinger \u2192 Grensesnitt, rull ned og aktiver "Allow iframe same origin" for streamingmodus.',
-  fi: 'Avaa Käyttäjäasetukset \u2192 Käyttöliittymä, vieritä alas ja ota "Allow iframe same origin" käyttöön suoratoistotilaa varten.',
-  is: 'Opnaðu Notandastillingar \u2192 Viðmót, skrunaðu niður og kveiktu á "Allow iframe same origin" fyrir streymisstillingu.',
-  sk: 'Otvorte Používateľské nastavenia \u2192 Rozhranie, posuňte sa nadol a zapnite „Allow iframe same origin" pre režim streamovania.',
-  sl: 'Odprite Uporabniške nastavitve \u2192 Vmesnik, pomaknite se navzdol in omogočite "Allow iframe same origin" za pretočni način.',
-  sr: 'Отворите Корисничка подешавања \u2192 Интерфејс, померите надоле и омогућите „Allow iframe same origin" за стриминг режим.',
-  bs: 'Otvorite Korisničke postavke \u2192 Sučelje, skrolajte prema dolje i uključite "Allow iframe same origin" za streaming mod.',
-  bg: 'Отворете Потребителски настройки \u2192 Интерфейс, превъртете надолу и активирайте „Allow iframe same origin" за поточен режим.',
-  mk: 'Отворете Кориснички поставки \u2192 Интерфејс, листајте надолу и овозможете „Allow iframe same origin" за стриминг режим.',
-  uk: 'Відкрийте Налаштування користувача \u2192 Інтерфейс, прокрутіть униз і ввімкніть «Allow iframe same origin» для потокового режиму.',
-  ru: 'Откройте Настройки пользователя \u2192 Интерфейс, прокрутите вниз и включите «Allow iframe same origin» для режима потоковой передачи.',
-  be: 'Адкрыйце Налады карыстальніка \u2192 Інтэрфейс, прагартайце ўніз і ўключыце «Allow iframe same origin» для струменевага рэжыму.',
-  lt: 'Atidarykite Naudotojo nustatymai \u2192 Sąsaja, slinkite žemyn ir įjunkite „Allow iframe same origin" srautiniam režimui.',
-  lv: 'Atveriet Lietotāja iestatījumi \u2192 Saskarne, ritiniet lejup un iespējojiet "Allow iframe same origin" straumēšanas režīmam.',
-  et: 'Ava Kasutaja seaded \u2192 Liides, keri alla ja luba „Allow iframe same origin" voogedastusrežiimi jaoks.',
-  ro: 'Deschide Setări utilizator \u2192 Interfață, derulează în jos și activează "Allow iframe same origin" pentru modul streaming.',
-  el: 'Ανοίξτε Ρυθμίσεις χρήστη \u2192 Διεπαφή, κυλήστε προς τα κάτω και ενεργοποιήστε το «Allow iframe same origin» για λειτουργία ροής.',
-  sq: 'Hapni Cilësimet e përdoruesit \u2192 Ndërfaqja, rrëshqitni poshtë dhe aktivizoni "Allow iframe same origin" për modalitetin e transmetimit.',
-  tr: 'Kullanıcı Ayarları \u2192 Arayüz\u2019ü açın, aşağı kaydırın ve akış modu için "Allow iframe same origin" seçeneğini etkinleştirin.',
-  az: 'İstifadəçi Ayarları \u2192 İnterfeys\u2019i açın, aşağı sürüşdürün və streaming rejimi üçün "Allow iframe same origin" seçimini aktivləşdirin.',
-  ar: 'افتح إعدادات المستخدم \u2190 الواجهة، مرر لأسفل وفعّل "Allow iframe same origin" لاستخدام وضع التدفق.',
-  he: 'פתח הגדרות משתמש \u2190 ממשק, גלול מטה והפעל את "Allow iframe same origin" למצב סטרימינג.',
-  zh: '打开 用户设置 \u2192 界面，向下滚动并启用"Allow iframe same origin"以使用流式模式。',
-  ja: 'ユーザー設定 \u2192 インターフェースを開き、下にスクロールして「Allow iframe same origin」を有効にするとストリーミングモードを使用できます。',
-  ko: '사용자 설정 \u2192 인터페이스를 열고 아래로 스크롤하여 "Allow iframe same origin"을 활성화하면 스트리밍 모드를 사용할 수 있습니다.',
-  vi: 'Mở Cài đặt người dùng \u2192 Giao diện, cuộn xuống và bật "Allow iframe same origin" để sử dụng chế độ phát trực tiếp.',
-  th: 'เปิดการตั้งค่าผู้ใช้ \u2192 อินเทอร์เฟซ เลื่อนลงและเปิดใช้งาน "Allow iframe same origin" เพื่อใช้โหมดสตรีม',
-  id: 'Buka Pengaturan Pengguna \u2192 Antarmuka, gulir ke bawah dan aktifkan "Allow iframe same origin" untuk mode streaming.',
-  ms: 'Buka Tetapan Pengguna \u2192 Antara Muka, tatal ke bawah dan dayakan "Allow iframe same origin" untuk mod strim.',
-  hi: 'उपयोगकर्ता सेटिंग्स \u2192 इंटरफ़ेस खोलें, नीचे स्क्रॉल करें और स्ट्रीमिंग मोड के लिए "Allow iframe same origin" सक्षम करें।',
-  bn: 'ব্যবহারকারী সেটিংস \u2192 ইন্টারফেস খুলুন, নিচে স্ক্রোল করুন এবং স্ট্রিমিং মোডের জন্য "Allow iframe same origin" সক্ষম করুন।',
-  sw: 'Fungua Mipangilio ya Mtumiaji \u2192 Kiolesura, sogeza chini na washa "Allow iframe same origin" kwa hali ya utiririshaji.'
+  en: 'Open Settings \u2192 Preferences (Interface on 0.13.5 and older), scroll down, and enable "iframe Sandbox Allow Same Origin" to use streaming mode.',
+  de: 'Öffne Einstellungen \u2192 Präferenzen (0.13.5: Benutzeroberfläche), scrolle nach unten und aktiviere „iFrame Sandbox: Gleichen Ursprung erlauben" für den Streaming-Modus.',
+  cs: 'Otevřete Nastavení \u2192 Předvolby (0.13.5: Rozhraní), sjeďte dolů a zapněte „Povolit stejný původ v sandboxu iframe" pro režim streamování.',
+  hu: 'Nyissa meg a Beállítások \u2192 Preferenciák (0.13.5: Felület) menüt, görgessen le, és kapcsolja be az „iframe sandbox: azonos eredet engedélyezése" opciót a streamelési módhoz.',
+  hr: 'Otvorite Postavke \u2192 Preferencije (0.13.5: Sučelje), pomaknite se prema dolje i uključite „Dopusti isto podrijetlo u iframe sandboxu" za streaming način.',
+  pl: 'Otwórz Ustawienia \u2192 Preferencje (0.13.5: Interfejs), przewiń w dół i włącz „Zezwól na \\'Same Origin\\' w iframe" dla trybu strumieniowego.',
+  fr: 'Ouvrez Paramètres (0.13.5: Réglages) \u2192 Préférences (0.13.5: Interface utilisateur), faites défiler vers le bas et activez « Autoriser la même origine dans l\\'iframe en bac à sable (0.13.5: Autoriser même origine dans l\\'iframe sandbox) » pour le mode streaming.',
+  nl: 'Open Instellingen \u2192 Voorkeuren (0.13.5: Interface), scrol omlaag en schakel "iframe-sandbox zelfde oorsprong toestaan" in voor streamingmodus.',
+  es: 'Abre Ajustes \u2192 Preferencias (0.13.5: Interfaz), desplázate hacia abajo y activa "Sandbox de iframe: Permitir Mismo Origen" para el modo streaming.',
+  pt: 'Abra Configurações \u2192 Preferências (0.13.5: Interface), role para baixo e ative "Permitir mesma origem no sandbox do iframe" para o modo streaming.',
+  it: 'Apri Impostazioni \u2192 Preferenze (0.13.5: Interfaccia), scorri in basso e attiva "iframe Sandbox Consenti stessa origine" per la modalità streaming.',
+  ca: 'Obre Preferències \u2192 Preferències (0.13.5: Interfície), desplaça\u2019t avall i activa "Permetre same-origin sandbox iframe" per al mode streaming.',
+  gl: 'Abre Configuración \u2192 Preferencias (0.13.5: Interfaz), desprázate cara abaixo e activa "Permitir a mesma orixe no sandbox do iframe" para o modo streaming.',
+  eu: 'Ireki Ezarpenak \u2192 Hobespenak (0.13.5: Interfazea), egin behera eta gaitu "Baimendu jatorri bera iframe ingurune isolatuan" streaming modua erabiltzeko.',
+  da: 'Åbn Indstillinger \u2192 Præferencer (0.13.5: Grænseflade), rul ned, og aktivér "iframe Sandbox tillad samme oprindelse" for streamingtilstand.',
+  sv: 'Öppna Inställningar \u2192 Preferenser (0.13.5: Gränssnitt), rulla ner och aktivera "iframe Sandbox Tillåt samma ursprung" för strömningsläge.',
+  no: 'Åpne Innstillinger \u2192 Preferanser (0.13.5: Grensesnitt), rull ned og aktiver "Tillat samme opprinnelse i iframe-sandkassen" for streamingmodus.',
+  fi: 'Avaa Asetukset \u2192 Mieltymykset (0.13.5: Käyttöliittymä), vieritä alas ja ota "Salli iframe hiekkalaatikko samasta alkuperästä" käyttöön suoratoistotilaa varten.',
+  is: 'Opnaðu Settings \u2192 Preferences (0.13.5: Interface), skrunaðu niður og kveiktu á "iframe Sandbox Allow Same Origin" fyrir streymisstillingu.',
+  sk: 'Otvorte Nastavenia \u2192 Predvoľby (0.13.5: Rozhranie), posuňte sa nadol a zapnite „Povoliť rovnaký pôvod v sandboxe iframe" pre režim streamovania.',
+  sl: 'Odprite Nastavitve \u2192 Prednostne nastavitve (0.13.5: Vmesnik), pomaknite se navzdol in omogočite "iframe Sandbox Allow Same Origin" za pretočni način.',
+  sr: 'Отворите Подешавања \u2192 Поставке (0.13.5: Изглед), померите надоле и омогућите „Изоловани iframe: дозволи исто порекло" за стриминг режим.',
+  bs: 'Otvorite Postavke \u2192 Preferencije (0.13.5: Sučelje), skrolajte prema dolje i uključite "Dozvoli isto porijeklo u iframe sandboxu" za streaming mod.',
+  bg: 'Отворете Настройки \u2192 Предпочитания (0.13.5: Интерфейс), превъртете надолу и активирайте „Разрешаване на същия произход в изолиран iframe" за поточен режим.',
+  mk: 'Отворете Settings \u2192 Preferences (0.13.5: Interface), листајте надолу и овозможете „iframe Sandbox Allow Same Origin" за стриминг режим.',
+  uk: 'Відкрийте Налаштування \u2192 Уподобання (0.13.5: Інтерфейс), прокрутіть униз і ввімкніть «Пісочниця iframe: дозволити те саме походження» для потокового режиму.',
+  ru: 'Откройте Настройки \u2192 Предпочтения (0.13.5: Интерфейс), прокрутите вниз и включите «Песочница iframe: разрешить тот же источник» для режима потоковой передачи.',
+  be: 'Адкрыйце Settings \u2192 Preferences (0.13.5: Interface), прагартайце ўніз і ўключыце «iframe Sandbox Allow Same Origin» для струменевага рэжыму.',
+  lt: 'Atidarykite Nustatymai \u2192 Parinktys (0.13.5: Sąsaja), slinkite žemyn ir įjunkite „iframe izoliuotoje aplinkoje leisti tą pačią kilmę" srautiniam režimui.',
+  lv: 'Atveriet Iestatījumi \u2192 Preferences (0.13.5: Saskarne), ritiniet lejup un iespējojiet "iframe smilškaste: atļaut to pašu izcelsmi" straumēšanas režīmam.',
+  et: 'Ava Seaded \u2192 Eelistused (0.13.5: Kasutajaliides), keri alla ja luba „iframe liivakast: luba sama päritolu" voogedastusrežiimi jaoks.',
+  ro: 'Deschide Setări \u2192 Preferințe (0.13.5: Interfață), derulează în jos și activează "Permite aceeași origine în sandbox-ul iframe" pentru modul streaming.',
+  el: 'Ανοίξτε Ρυθμίσεις \u2192 Προτιμήσεις (0.13.5: Διεπαφή Χρήστη), κυλήστε προς τα κάτω και ενεργοποιήστε το «Επιτρέπεται η ίδια προέλευση σε iframe με sandbox» για λειτουργία ροής.',
+  sq: 'Hapni Settings \u2192 Preferences (0.13.5: Interface), rrëshqitni poshtë dhe aktivizoni "iframe Sandbox Allow Same Origin" për modalitetin e transmetimit.',
+  tr: 'Ayarlar \u2192 Tercihler\u2019i (0.13.5: Arayüz\u2019ü) açın, aşağı kaydırın ve akış modu için "iframe Korumalı Alanı Aynı Kaynağa İzin Ver" seçeneğini etkinleştirin.',
+  az: 'Ayarlar \u2192 Tərcihlər (0.13.5: İnterfeys)\u2019i açın, aşağı sürüşdürün və streaming rejimi üçün "iframe Sandbox: Eyni mənbəyə (Same Origin) icazə ver" seçimini aktivləşdirin.',
+  ar: 'افتح الاعدادات \u2190 التفضيلات (0.13.5: واجهه المستخدم)، مرر لأسفل وفعّل "السماح بالأصل نفسه في بيئة iframe المعزولة" لاستخدام وضع التدفق.',
+  he: 'פתח הגדרות \u2190 העדפות (0.13.5: ממשק), גלול מטה והפעל את "אפשר גישה מאותו מקור בארגז החול של iframe" למצב סטרימינג.',
+  zh: '打开 设置 \u2192 偏好设置 (0.13.5: 界面)，向下滚动并启用"iframe 沙盒允许同源访问"以使用流式模式。',
+  ja: '設定 \u2192 環境設定 (0.13.5: インターフェース)を開き、下にスクロールして「iframeサンドボックスに同じオリジンを許可」を有効にするとストリーミングモードを使用できます。',
+  ko: '설정 \u2192 환경설정 (0.13.5: 인터페이스)을(를) 열고 아래로 스크롤하여 "iframe 샌드박스에서 동일한 오리진 허용"을 활성화하면 스트리밍 모드를 사용할 수 있습니다.',
+  vi: 'Mở Cài đặt \u2192 Tùy chọn (0.13.5: Giao diện), cuộn xuống và bật "iframe Sandbox cho phép cùng nguồn gốc" để sử dụng chế độ phát trực tiếp.',
+  th: 'เปิดการตั้งค่า \u2192 ค่ากำหนด (0.13.5: อินเทอร์เฟซ) เลื่อนลงและเปิดใช้งาน "ให้ iframe Sandbox ใช้แหล่งที่มาเดียวกันได้" เพื่อใช้โหมดสตรีม',
+  id: 'Buka Pengaturan \u2192 Preferensi (0.13.5: Antarmuka), gulir ke bawah dan aktifkan "Sandbox iframe Izinkan Same Origin" untuk mode streaming.',
+  ms: 'Buka Tetapan \u2192 Keutamaan (0.13.5: Antara Muka), tatal ke bawah dan dayakan "Benarkan Akses Asal Sama dalam Sandbox iframe" untuk mod strim.',
+  hi: 'सेटिंग्स \u2192 प्राथमिकताएँ (0.13.5: इंटरफेस) खोलें, नीचे स्क्रॉल करें और स्ट्रीमिंग मोड के लिए "iframe सैंडबॉक्स में समान ओरिजिन की अनुमति दें" सक्षम करें।',
+  bn: 'সেটিংসমূহ \u2192 পছন্দসমূহ (0.13.5: ইন্টারফেস) খুলুন, নিচে স্ক্রোল করুন এবং স্ট্রিমিং মোডের জন্য "iframe স্যান্ডবক্সে একই অরিজিনের অনুমতি দিন" সক্ষম করুন।',
+  sw: 'Fungua Settings \u2192 Preferences (0.13.5: Interface), sogeza chini na washa "iframe Sandbox Allow Same Origin" kwa hali ya utiririshaji.'
 };
 
 (function() {
@@ -2190,8 +2190,8 @@ STREAMING_OBSERVER_SCRIPT = """
              'Streaming visualization unavailable';
     var errBody = (typeof _ivErrBodyStr !== 'undefined' &&
               (_ivErrBodyStr[_lang] || _ivErrBodyStr.en)) ||
-             'Open User Settings \u2192 Interface, scroll down, and enable ' +
-             '"Allow iframe same origin" to use streaming mode.';
+             'Open Settings \u2192 Preferences (Interface on 0.13.5 and older), scroll down, and enable ' +
+             '"iframe Sandbox Allow Same Origin" to use streaming mode.';
     function _esc(str) {
       return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;')
                       .replace(/>/g, '&gt;').replace(/"/g, '&quot;');

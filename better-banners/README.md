@@ -2,7 +2,7 @@
 
 <img width="6400" height="1600" alt="banner-better-banners" src="https://github.com/user-attachments/assets/6296f5ce-2ec9-4df4-aab4-628585ca7124" />
 
-Makes the banners you already manage in **Admin Panel → Settings → General → Banners** reach your users properly: in every chat, at the top of the page or right above the message input, collapsible and dismissible, updated live and shown in each user's language.
+Makes the banners you already manage in **Settings → Interface → Banners** (**Admin Panel → Settings → General** on Open WebUI 0.13.5 and older) reach your users properly: in every chat, at the top of the page or right above the message input, collapsible and dismissible, updated live and shown in each user's language.
 
 ---
 
@@ -15,7 +15,7 @@ Makes the banners you already manage in **Admin Panel → Settings → General �
 | 🔽 **Collapsible** | One small pill sits at the edge of the banners and shows how many there are. Clicking it collapses all banners into it. Clicking it again brings them back. The choice is remembered, and a new or edited banner expands them again for everyone. |
 | ✖️ **Dismissible** | Banners with **Dismissible** turned on get a close button and stay gone for that user. Inside chats, banners without it cannot be closed, only collapsed. |
 | ⚡ **Live updates** | Add, edit or remove a banner and every open tab updates within about 2 seconds, without a reload. |
-| 🌍 **Translations** | Banner translations you set in the admin panel are shown in each user's language. |
+| 🌍 **Translations** | Banner translations you set in the admin settings are shown in each user's language. |
 | 🎨 **Sleek design** | Frosted, color-coded cards for Info, Success, Warning and Error that follow light and dark mode. |
 | 📝 **Formatting** | Markdown (**bold**, *italic*, `code`, lists, headings, links) or HTML with inline styles, like Open WebUI's own banners. |
 | 🤝 **Plays well with others** | Built on the [Shared Assets Protocol](../shared-assets-protocol/), so it runs side by side with other plugins that add code to Open WebUI. |
@@ -38,24 +38,24 @@ Makes the banners you already manage in **Admin Panel → Settings → General �
 
 | File | Type | Install location |
 |------|------|-----------------|
-| `event.py` | Event | Admin Panel → Functions |
+| `event.py` | Event | Settings → Functions (Admin Panel → Functions on 0.13.5 and older) |
 
 ---
 
 ## 🚀 Setup
 
 1. Copy the contents of `event.py`
-2. In Open WebUI: **Admin Panel → Functions → + New Function**
+2. In Open WebUI: **Settings → Functions → +** (**Admin Panel → Functions** on Open WebUI 0.13.5 and older)
 3. Paste, **Save**, and switch the function **on**
 4. Reload the page once
 
-Your banners now show up in the new style inside every chat. Manage them as before under **Admin Panel → Settings → General → Banners**.
+Your banners now show up in the new style inside every chat. Manage them as before under **Settings → Interface → Banners** (**Admin Panel → Settings → General** on Open WebUI 0.13.5 and older).
 
 ---
 
 ## ⚙️ Settings
 
-Open **Admin Panel → Functions → Better Banners → gear icon**.
+Open **Settings → Functions → Better Banners → gear icon** (**Admin Panel → Functions** on Open WebUI 0.13.5 and older).
 
 | Valve | Default | What it does |
 |---|---|---|
@@ -106,7 +106,7 @@ Turn the function off before deleting it. A deleted function cannot tell the ser
 
 ## ⚠️ Limits
 
-- Banners show in chats. Other pages (Workspace, Admin Panel, Notes) show none.
+- Banners show in chats. Other pages (Workspace, admin pages, Notes) show none.
 - The pill and dismiss buttons are labelled in English. The banner text itself follows each user's language.
 - With several servers that do not share a data folder, turning the function off takes effect on each of the other servers after its next restart.
 

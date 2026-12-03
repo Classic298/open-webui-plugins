@@ -3,7 +3,7 @@ title: Prune
 author: classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298/prune-open-webui
-version: 0.12.1
+version: 0.12.2
 required_open_webui_version: 0.11.3
 description: Automatic, throttled database and storage cleanup. Configure retention via Valves (0 = disabled); pruning runs event-driven on one worker only, slowly, so a live instance stays responsive.
 """
@@ -202,6 +202,7 @@ class PrunePreviewResult(BaseModel):
     orphaned_notes: int = 0
     orphaned_skills: int = 0
     orphaned_folders: int = 0
+    folder_memories: int = 0
     orphaned_uploads: int = 0
     orphaned_vector_collections: int = 0
     orphaned_kb_metadata: int = 0
@@ -231,6 +232,7 @@ class PrunePreviewResult(BaseModel):
             + self.orphaned_notes
             + self.orphaned_skills
             + self.orphaned_folders
+            + self.folder_memories
             + self.orphaned_uploads
             + self.orphaned_vector_collections
             + self.orphaned_kb_metadata
@@ -281,6 +283,7 @@ class PrunePreviewResult(BaseModel):
             },
             "Organization": {
                 "Orphaned folders": self.orphaned_folders,
+                "Memories in deleted folders": self.folder_memories,
             },
             "Storage": {
                 "Orphaned vector collections": self.orphaned_vector_collections,
@@ -298,6 +301,7 @@ class PrunePreviewResult(BaseModel):
 # Core: lock + vector database cleaners (from prune_core.py)
 # ============================================================================
 
+import hashlib
 import logging
 import json
 import uuid
@@ -809,6 +813,16 @@ class VectorDatabaseCleaner(ABC):
         if deleted:
             log.info(f"Deleted {deleted} orphaned memories")
         return deleted
+
+    def delete_memories(self, uid: str, memory_ids: list[str]) -> None:
+        """Remove specific memories from one user's memory collection."""
+        client = getattr(self, "vector_db_client", None)
+        if client is None:
+            return
+        try:
+            client.delete(collection_name=f"user-memory-{uid}", ids=memory_ids)
+        except Exception as e:
+            log.debug(f"Failed to delete memories for {uid}: {e}")
 
 
 class ChromaDatabaseCleaner(VectorDatabaseCleaner):
@@ -2870,6 +2884,7 @@ from open_webui.config import (
     ENABLE_QDRANT_MULTITENANCY_MODE,
     ENABLE_MILVUS_MULTITENANCY_MODE,
 )
+from open_webui.utils.json_codec import JSONCodec
 from open_webui.storage.provider import Storage
 from open_webui.events import EVENTS, publish_event
 
@@ -2909,6 +2924,10 @@ try:
     from open_webui.models.access_grants import AccessGrant
 except ImportError:
     AccessGrant = None
+try:
+    from open_webui.models.folder_views import FolderViewState
+except ImportError:
+    FolderViewState = None
 
 try:
     from open_webui.retrieval.vector.factory import VECTOR_DB_CLIENT, VECTOR_DB
@@ -3709,6 +3728,7 @@ async def count_orphaned_records(
         "automation_runs": 0,
         "channels": 0,
         "channel_messages": 0,
+        "folder_memories": 0,
     }
 
     try:
@@ -3806,6 +3826,7 @@ async def count_orphaned_records(
             if form_data.delete_orphaned_folders:
                 _shared_exempt["folders"] = preserved_folder_ids
 
+            orphan_folder_ids = set()
             for key, table_cls, user_id_col, enabled in _table_flag_map:
                 if enabled:
                     # Stream and filter in Python, matching execution exactly:
@@ -3828,7 +3849,32 @@ async def count_orphaned_records(
                             and str(_rid) not in exempt_ids
                         ):
                             n += 1
+                            if key == "folders":
+                                orphan_folder_ids.add(str(_rid))
                     counts[key] = n
+
+            # Execute deletes the memories filed in these folders with them
+            if orphan_folder_ids and hasattr(Memories, "delete_memories_by_folder_ids"):
+                _prog_stage(
+                    "Counting memories in deleted folders",
+                    await _count_rows(
+                        db, Memory, filter_clause=Memory.folder_id.isnot(None)
+                    ),
+                )
+                async for _mid, mem_uid, folder_id in stream_rows(
+                    db,
+                    Memory.id,
+                    Memory.user_id,
+                    Memory.folder_id,
+                    filter_clause=Memory.folder_id.isnot(None),
+                ):
+                    _prog_tick()
+                    counted_as_orphaned = (
+                        form_data.delete_orphaned_memories
+                        and str(mem_uid) not in active_user_ids
+                    )
+                    if str(folder_id) in orphan_folder_ids and not counted_as_orphaned:
+                        counts["folder_memories"] += 1
 
             # Count orphaned chat_messages (chat_id references a chat that no longer exists)
             if form_data.delete_orphaned_chat_messages:
@@ -5315,7 +5361,17 @@ async def delete_inactive_users(
                         # Like the admin delete: drops live sessions, notifies webhooks
                         try:
                             await publish_event(
-                                _STATE["app"],
+                                Request(
+                                    {
+                                        "type": "http",
+                                        "method": "GET",
+                                        "path": "/internal",
+                                        "query_string": b"",
+                                        "headers": [],
+                                        "scheme": "http",
+                                        "app": _STATE["app"],
+                                    }
+                                ),
                                 EVENTS.USER_DELETED,
                                 subject_id=user.id,
                                 source="prune",
@@ -5808,6 +5864,7 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                 orphaned_notes=orphaned_counts["notes"],
                 orphaned_skills=orphaned_counts["skills"],
                 orphaned_folders=orphaned_counts["folders"],
+                folder_memories=orphaned_counts["folder_memories"],
                 orphaned_uploads=orphaned_uploads,
                 orphaned_vector_collections=orphaned_vector_collections,
                 orphaned_kb_metadata=orphaned_kb_metadata,
@@ -6165,6 +6222,7 @@ async def run_prune(form_data: PruneDataForm) -> dict:
 
         if form_data.delete_orphaned_folders:
             folders_deleted = 0
+            deleted_folder_ids = []
             _prog_stage("Deleting orphaned folders")
             async with get_async_db() as db:
                 for folder in await get_all_folders(db=db):
@@ -6185,10 +6243,42 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                                     )
                                 )
                             )
+                        if FolderViewState is not None:
+                            await db.execute(
+                                delete(FolderViewState).where(
+                                    FolderViewState.folder_id == folder.id
+                                )
+                            )
                         folders_deleted += 1
+                        deleted_folder_ids.append(folder.id)
                         deleted_others += 1
                         await db.commit()
                         await _pace()
+            if deleted_folder_ids and hasattr(
+                Memories, "delete_memories_by_folder_ids"
+            ):
+                _prog_stage(
+                    "Deleting memories in deleted folders", len(deleted_folder_ids)
+                )
+                folder_memories_deleted = 0
+                batch_size = 500
+                for i in range(0, len(deleted_folder_ids), batch_size):
+                    batch = deleted_folder_ids[i : i + batch_size]
+                    batch_deleted = 0
+                    for memory_user_id, memory_ids in (
+                        await Memories.delete_memories_by_folder_ids(batch)
+                    ).items():
+                        await asyncio.to_thread(
+                            vector_cleaner.delete_memories, memory_user_id, memory_ids
+                        )
+                        batch_deleted += len(memory_ids)
+                    folder_memories_deleted += batch_deleted
+                    _prog_tick(len(batch))
+                    await _pace(batch_deleted)
+                if folder_memories_deleted > 0:
+                    log.info(
+                        f"Deleted {folder_memories_deleted} memories in deleted folders"
+                    )
             if folders_deleted > 0:
                 log.info(f"Deleted {folders_deleted} orphaned folders")
         else:
@@ -6404,12 +6494,404 @@ async def run_prune(form_data: PruneDataForm) -> dict:
         PruneLock.release()
 
 
+# ===========================================================================
+# Live reload broadcast
+# ---------------------------------------------------------------------------
+# Each load publishes over Redis; a peer whose cached code differs from the
+# database re-executes it. register(app) is yours and must be idempotent; gate
+# each producer on reload_active(app).
+# ===========================================================================
+RELOAD_STATE_ATTR = "_owui_live_reload"  # {key: {active, exec_id, listener, impl}}
+# Bump when the listener changes: a newer copy replaces a running listener.
+RELOAD_IMPL_VERSION = 2
+RELOAD_EXEC_ID = uuid.uuid4().hex  # new on every exec of this source
+# Open WebUI runs each function as module "function_<id>_<hex>" (older: "function_<id>").
+RELOAD_FUNCTION_ID = re.sub(r"_[0-9a-f]{32}$", "", __name__.removeprefix("function_"))
+
+reload_log = logging.getLogger("owui-live-reload")
+# asyncio only keeps weak references to tasks.
+reload_tasks: set = set()
+
+
+def reload_state(app: Any) -> dict:
+    registry = getattr(app.state, RELOAD_STATE_ATTR, None)
+    if not isinstance(registry, dict):
+        registry = {}
+        app.state.__setattr__(RELOAD_STATE_ATTR, registry)
+    return registry.setdefault(ASSET_KEY, {})
+
+
+def reload_active(app: Any) -> bool:
+    return bool(reload_state(app).get("active"))
+
+
+def reload_channel(key: Optional[str] = None) -> str:
+    from open_webui.env import REDIS_KEY_PREFIX
+
+    return f"{REDIS_KEY_PREFIX}:live-reload:{key or ASSET_KEY}"
+
+
+def reload_mark_loaded(app: Any) -> None:
+    register(app)
+    state = reload_state(app)
+    state["active"] = True
+    state["exec_id"] = RELOAD_EXEC_ID
+
+
+async def reload_publish(app: Any, active: bool, key: Optional[str] = None) -> None:
+    redis = getattr(app.state, "redis", None)
+    if redis is None:
+        return
+    try:
+        await redis.publish(reload_channel(key), JSONCodec.dumps({"active": active}))
+    except Exception as e:
+        reload_log.warning("[%s] publish failed: %s", ASSET_KEY, type(e).__name__)
+
+
+async def reload_ensure_listener(app: Any) -> None:
+    state = reload_state(app)
+    listener = state.get("listener")
+    if listener is not None:
+        # True: an older copy is still subscribing; it gets replaced on a later event.
+        if listener is True or state.get("impl", 0) >= RELOAD_IMPL_VERSION:
+            return
+        listener.cancel()
+    redis = getattr(app.state, "redis", None)
+    if redis is None:
+        return
+
+    from types import SimpleNamespace
+
+    from open_webui.models.functions import Functions
+    from open_webui.utils.plugin import (
+        get_function_module_from_cache,
+        get_functions_cache,
+    )
+
+    async def listen():
+        delay = 1
+        while True:
+            pubsub = redis.pubsub()
+            connected_at = None
+            try:
+                await pubsub.subscribe(reload_channel())
+                connected_at = asyncio.get_running_loop().time()
+                async for message in pubsub.listen():
+                    if message.get("type") != "message":
+                        continue
+                    if not JSONCodec.loads(message["data"])["active"]:
+                        state["active"] = False
+                        state["disabled"] = True
+                        continue
+                    state["disabled"] = False
+                    was_active = state.get("active")
+                    # Enable broadcasts arrive before is_active commits; bootstrap trusts this flag.
+                    state["active"] = True
+                    context = SimpleNamespace(app=app)
+                    if not was_active:
+                        # Force a fresh exec so its bootstrap registers again.
+                        get_functions_cache(context).pop(RELOAD_FUNCTION_ID, None)
+                    try:
+                        function_module, _, _ = await get_function_module_from_cache(
+                            context, RELOAD_FUNCTION_ID
+                        )
+                        # Peers never see a valves save; re-read them like Open WebUI's dispatch does.
+                        if hasattr(function_module, "Valves"):
+                            valves = await Functions.get_function_valves_by_id(
+                                RELOAD_FUNCTION_ID
+                            )
+                            function_module.valves = function_module.Valves(
+                                **(valves or {})
+                            )
+                    except Exception as e:
+                        reload_log.warning(
+                            "[%s] reload from db failed: %s",
+                            ASSET_KEY,
+                            type(e).__name__,
+                        )
+            except Exception as e:
+                # Only a link that held for a minute starts a new outage; flaps don't.
+                now = asyncio.get_running_loop().time()
+                if connected_at is not None and now - connected_at > 60:
+                    delay = 1
+                if delay == 1:
+                    reload_log.warning(
+                        "[%s] listener failed: %s, retrying until Redis is back",
+                        ASSET_KEY,
+                        type(e).__name__,
+                    )
+            finally:
+                try:
+                    await pubsub.aclose()
+                except Exception:
+                    pass
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60)
+
+    state["listener"] = asyncio.create_task(listen())
+    state["impl"] = RELOAD_IMPL_VERSION
+
+
+def reload_bootstrap() -> None:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def bootstrap():
+        try:
+            from open_webui.main import app
+            from open_webui.models.functions import Functions
+
+            own = await Functions.get_function_by_id(RELOAD_FUNCTION_ID)
+            # Loading a disabled function (e.g. for its valves) must not switch it on.
+            if own is None or not (own.is_active or reload_active(app)):
+                return
+            reload_mark_loaded(app)
+            await reload_ensure_listener(app)
+            await reload_publish(app, True)
+        except Exception as e:
+            reload_log.warning("[%s] bootstrap failed: %s", ASSET_KEY, type(e).__name__)
+
+    task = loop.create_task(bootstrap())
+    reload_tasks.add(task)
+    task.add_done_callback(reload_tasks.discard)
+
+
+async def reload_on_event(
+    app: Any, event: Optional[dict], event_name: Optional[str]
+) -> None:
+    await reload_ensure_listener(app)
+    state = reload_state(app)
+
+    subject_id = ((event or {}).get("subject") or {}).get("id")
+    asset_withdraw_deleted(app, event, event_name)
+    if event_name == "function.deleted" and subject_id:
+        # Its own listeners on other containers switch its fragment off.
+        await reload_publish(app, False, f"function_{subject_id}")
+
+    is_own = subject_id == RELOAD_FUNCTION_ID
+    # function.disable_started/enable_started: old names up to Open WebUI 0.13.5, remove them in a future version.
+    if is_own and event_name in ("function.disabling", "function.disable_started"):
+        state["active"] = False
+        state["disabled"] = True
+        await reload_publish(app, False)
+        return
+    if is_own and event_name in ("function.enabling", "function.enable_started"):
+        state["disabled"] = False
+    elif state.get("disabled"):
+        # Events read the function list before is_active commits and still arrive.
+        return
+    if is_own and event_name in ("function.valves_updated", "function.updated"):
+        await reload_publish(app, True)
+
+    current = state.get("active") and state.get("exec_id") == RELOAD_EXEC_ID
+    if current and event_name != "system.startup.completed":
+        return
+    reload_mark_loaded(app)
+    await reload_publish(app, True)
+
+
+# =========================== end live reload block =========================
+
+
+# ===========================================================================
+# Shared static-asset registry
+# --- KEEP BYTE-IDENTICAL IN EVERY PLUGIN THAT USES IT ----------------------
+# ---------------------------------------------------------------------------
+# Each plugin publishes a fragment into one app.state registry and the route
+# composes them per request, so load order is irrelevant. Per-process: each
+# container serves what it has loaded.
+#
+# Contract:
+#   * ASSET_REGISTRY_ATTR, ASSET_ROUTE_ATTR, the entry shape and the paths are
+#     the interop surface. The route owner's copy serves everyone.
+#   * Fragments are keyed by the plugin's module name (ASSET_KEY), which Open
+#     WebUI keeps unique per install.
+#   * Lower `order` composes first (default 0).
+#   * Producers run on the event loop for every request, 304s included: return
+#     a prebuilt string, no I/O, no locks.
+#   * Return "" to withdraw. A deleted plugin never sees its own deletion; any
+#     other plugin calling asset_withdraw_deleted() drops its fragments.
+#   * Inline fragments only: <script src> / @import lands after hydration.
+# ===========================================================================
+LOADER_PATH = "/static/loader.js"
+CUSTOM_CSS_PATH = "/static/custom.css"
+SHARED_ASSET_TYPES = {
+    LOADER_PATH: "application/javascript; charset=utf-8",
+    CUSTOM_CSS_PATH: "text/css; charset=utf-8",
+}
+ASSET_REGISTRY_ATTR = "_owui_static_fragments"  # {path: {key: entry}}
+ASSET_ROUTE_ATTR = "_owui_shared_asset"  # set to the path the route serves
+ASSET_IMPL_ATTR = "_owui_shared_asset_impl"  # implementation version of the route
+# Bump on any behaviour change: the newest copy takes over the route.
+ASSET_IMPL_VERSION = 5
+# "function_<id>" or "tool_<id>"; newer Open WebUI adds a random "_<hex>".
+ASSET_KEY = re.sub(r"^((?:function|tool)_.+?)_[0-9a-f]{32}$", r"\1", __name__)
+
+# Warn once per (path, key, exception type): compose runs on every page load.
+_ASSET_WARNED: set = set()
+
+
+def asset_fragments(app: Any, path: str) -> dict:
+    registry = getattr(app.state, ASSET_REGISTRY_ATTR, None)
+    if not isinstance(registry, dict):
+        registry = {}
+        app.state.__setattr__(ASSET_REGISTRY_ATTR, registry)
+    bucket = registry.get(path)
+    if not isinstance(bucket, dict):
+        bucket = {}
+        registry[path] = bucket
+    return bucket
+
+
+def asset_sort_key(item):
+    """(order, key); a non-int order falls back to 0 so it cannot break sorted()."""
+    key, entry = item
+    try:
+        order = int(entry.get("order", 0))
+    except (TypeError, ValueError):
+        order = 0
+    return (order, key)
+
+
+def asset_withdraw_deleted(app: Any, event: Any, event_name: Any) -> None:
+    """Drop a deleted plugin's fragments; call it from your event handler."""
+    if event_name not in ("function.deleted", "tool.deleted"):
+        return
+    kind = event_name.split(".")[0]
+    subject_id = ((event or {}).get("subject") or {}).get("id")
+    for bucket in getattr(app.state, ASSET_REGISTRY_ATTR, {}).values():
+        bucket.pop(f"{kind}_{subject_id}", None)
+
+
+def asset_strip_block(content: str, start_marker: str, end_marker: str) -> str:
+    """Remove every marker-wrapped block, leaving other content untouched."""
+    while start_marker in content:
+        start = content.find(start_marker)
+        end = content.find(end_marker, start)
+        if end == -1:
+            # No end marker: the block was appended last, so drop to EOF.
+            content = content[:start]
+            break
+        end += len(end_marker)
+        if content[end : end + 1] == "\n":
+            end += 1
+        content = content[:start] + content[end:]
+    return content
+
+
+def asset_compose(app: Any, path: str) -> str:
+    """Disk file plus every registered fragment, in (order, key) order."""
+    import logging
+
+    try:
+        from open_webui.env import STATIC_DIR
+
+        target = Path(STATIC_DIR) / path.rsplit("/", 1)[-1]
+        body = (
+            ""
+            if (target.is_symlink() or not target.is_file())
+            else target.read_text(encoding="utf-8")
+        )
+    except Exception:
+        body = ""
+
+    ordered = sorted(asset_fragments(app, path).items(), key=asset_sort_key)
+    # A bare newline lets one fragment run into the next: "a\n(b)" is a call.
+    separator = "\n;\n" if path == LOADER_PATH else "\n\n"
+    # Strip first: an older file-writing build may have left a block on disk.
+    for _key, entry in ordered:
+        body = asset_strip_block(body, entry["start"], entry["end"])
+    body = body.rstrip()
+
+    for key, entry in ordered:
+        try:
+            block = (entry["js"]() or "").strip()
+        except Exception as exc:
+            mark = (path, key, type(exc).__name__)
+            if mark not in _ASSET_WARNED:
+                if len(_ASSET_WARNED) > 256:
+                    _ASSET_WARNED.clear()
+                _ASSET_WARNED.add(mark)
+                logging.getLogger("owui-shared-assets").warning(
+                    "fragment %r failed for %s - it will be omitted",
+                    key,
+                    path,
+                    exc_info=True,
+                )
+            continue
+        if block:
+            body = (body + separator if body else "") + block
+    return body + "\n" if body else ""
+
+
+def asset_register(
+    app: Any, path: str, start: str, end: str, producer, order: int = 0
+) -> None:
+    """Publish a fragment and ensure the route exists. Idempotent."""
+    from starlette.responses import Response
+    from starlette.routing import Mount, Route
+
+    asset_fragments(app, path)[ASSET_KEY] = {
+        "start": start,
+        "end": end,
+        "js": producer,
+        "order": order,
+    }
+
+    for existing in app.routes:
+        if getattr(existing, ASSET_ROUTE_ATTR, None) != path:
+            continue
+        if getattr(existing, ASSET_IMPL_ATTR, 0) >= ASSET_IMPL_VERSION:
+            return  # an equal or newer implementation already owns the route
+        break  # ours is newer - fall through and replace it
+
+    # Fragments live on app.state, so replacing the route loses nothing.
+    app.routes[:] = [r for r in app.routes if getattr(r, "path", "") != path]
+    media_type = SHARED_ASSET_TYPES.get(path, "text/plain; charset=utf-8")
+
+    async def serve_asset(request):
+        content = asset_compose(app, path)
+        etag = (
+            '"owui-'
+            # Cache validator only; a bare md5() raises on FIPS hosts.
+            + hashlib.md5(
+                (path + "\x00" + content).encode("utf-8"), usedforsecurity=False
+            ).hexdigest()
+            + '"'
+        )
+        # no-cache, not no-store: no-store would disable the 304 below.
+        headers = {
+            "Cache-Control": "no-cache, must-revalidate, private",
+            "ETag": etag,
+        }
+        # Gzipping proxies send the tag back weakened to W/"...".
+        if request.headers.get("if-none-match", "").removeprefix("W/") == etag:
+            return Response(status_code=304, headers=headers)
+        # Starlette only adds charset for text/*.
+        return Response(content, media_type=media_type, headers=headers)
+
+    insert_at = len(app.routes)
+    for position, existing in enumerate(app.routes):
+        if isinstance(existing, Mount) and getattr(existing, "name", "") == "static":
+            insert_at = position
+            break
+    shared = Route(path, serve_asset, methods=["GET"])
+    setattr(shared, ASSET_ROUTE_ATTR, path)
+    setattr(shared, ASSET_IMPL_ATTR, ASSET_IMPL_VERSION)
+    app.routes.insert(insert_at, shared)
+
+
+# =========================== end shared asset block ========================
+
+
 # ============================================================================
 # Event plugin layer: valves, single-worker election, event routing,
 # manual admin UI + API (same deletion engine as the automatic passes)
 # ============================================================================
 
-PLUGIN_VERSION = "0.12.1"
+PLUGIN_VERSION = "0.12.2"
 MAX_RUN_LOG_LINES = 4000
 MAX_RUNS_KEPT = 20
 
@@ -6422,7 +6904,7 @@ _STATE = {
     "redis": None,
     "redis_prefix": "open-webui",
     "redis_tried": False,
-    "function_id": None,
+    "function_id": RELOAD_FUNCTION_ID,
     "app": None,
     "full_sweep_pending": False,
 }
@@ -7001,6 +7483,10 @@ def _sanitize_manual_form(body: dict) -> dict:
     return out
 
 
+def _without_load_suffix(module_name: str) -> str:
+    return re.sub(r"_[0-9a-f]{32}$", "", module_name)
+
+
 def mount_routes(app, settings: dict):
     from open_webui.utils.auth import get_admin_user, bearer_security
 
@@ -7013,10 +7499,10 @@ def mount_routes(app, settings: dict):
     stale = [
         r
         for r in app.router.routes
-        if getattr(r, "path", None) == prefix
-        or str(getattr(r, "path", "")).startswith(prefix + "/")
         # never Open WebUI's own routes, e.g. with a route_prefix of /api
-        if hasattr(r, "endpoint") and r.endpoint.__module__ == __name__
+        if hasattr(r, "endpoint")
+        and _without_load_suffix(r.endpoint.__module__)
+        == _without_load_suffix(__name__)
     ]
     if stale:
         # Module was re-executed (in-place code update). Starlette can't swap a
@@ -7225,6 +7711,20 @@ def mount_routes(app, settings: dict):
         routes[spa_i:spa_i] = added
 
 
+def register(app: Any) -> None:
+    async def init_from_db():
+        # Open WebUI sets valves only on dispatch, so a fresh load reads them itself.
+        valves = await Functions.get_function_valves_by_id(RELOAD_FUNCTION_ID)
+        v = Event.Valves(**(valves or {})).model_dump()
+        _PACE["rows_per_second"] = max(0, int(v["deletion_rows_per_second"] or 0))
+        _PACE["scan_rows_per_second"] = max(0, int(v.get("scan_rows_per_second") or 0))
+        Event.instance._init(app, v)
+
+    task = asyncio.create_task(init_from_db())
+    reload_tasks.add(task)
+    task.add_done_callback(reload_tasks.discard)
+
+
 class Event:
     class Valves(BaseModel):
         enable_automatic_deletion: bool = Field(
@@ -7357,7 +7857,7 @@ class Event:
         )
         delete_orphaned_folders: bool = Field(
             default=True,
-            description="Delete folders that belonged to deleted users, except those below a folder a living user owns.",
+            description="Delete folders that belonged to deleted users, with the memories filed in them, except those below a folder a living user owns.",
         )
         exempt_shared_orphaned_folders: bool = Field(
             default=True,
@@ -7391,8 +7891,13 @@ class Event:
             default="created_at",
             description="\u21b3 How a knowledge base's age is measured: `created_at` (time since it was created) or `updated_at` (time since it was last changed).",
         )
+
+    instance: Optional["Event"] = None
+
     def __init__(self):
         self.valves = self.Valves()
+        Event.instance = self
+        reload_bootstrap()
 
     def _init(self, app, v: dict):
         """Idempotent per-worker init; also runs lazily after an in-place code
@@ -7421,6 +7926,7 @@ class Event:
         __id__: str = None,
         **kwargs,
     ):
+        await reload_on_event(__app__, event, __event_name__)
         # Snapshot valves; the module is a shared singleton reassigned per dispatch.
         v = self.valves.model_dump()
         _PACE["rows_per_second"] = max(0, int(v["deletion_rows_per_second"] or 0))
@@ -7464,7 +7970,14 @@ class Event:
         cooldown_minutes = int(v["event_recheck_minutes"] or 0)
         cooldown = max(60, cooldown_minutes * 60)
 
-        if name in ("chat.created", "chat.deleted", "chat.deleted_all", "message.created"):
+        # chat.deleted_all, auth.login, file.deleted_all: old names up to Open WebUI 0.13.5, remove them in a future version.
+        if name in (
+            "chat.created",
+            "chat.deleted",
+            "chat.all_deleted",
+            "chat.deleted_all",
+            "message.created",
+        ):
             if (
                 cooldown_minutes > 0
                 and (
@@ -7475,7 +7988,7 @@ class Event:
             ):
                 _spawn_targeted_pass(v, "chats", lambda: _pass_chats(v))
 
-        elif name in ("auth.login", "user.created"):
+        elif name in ("auth.logged_in", "auth.login", "user.created"):
             if (
                 cooldown_minutes > 0
                 and _days(v["inactive_user_days"]) is not None
@@ -7483,7 +7996,12 @@ class Event:
             ):
                 _spawn_targeted_pass(v, "users", lambda: _pass_users(v))
 
-        elif name in ("user.deleted", "knowledge.deleted", "file.deleted_all"):
+        elif name in (
+            "user.deleted",
+            "knowledge.deleted",
+            "file.all_deleted",
+            "file.deleted_all",
+        ):
             if event.get("source") != "prune" and _claim_full_sweep(v):
                 _spawn(
                     "full",
@@ -7499,8 +8017,19 @@ _PAGE_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Prune - Open WebUI</title>
+<script>
+// Open WebUI's 'her' theme is light
+const systemDark=matchMedia('(prefers-color-scheme: dark)');
+const applyTheme=()=>{
+  const theme=localStorage.theme||'system';
+  const isDark=theme==='system'?systemDark.matches:theme!=='light'&&theme!=='her';
+  document.documentElement.classList.toggle('dark',isDark);
+};
+applyTheme();
+systemDark.addEventListener('change',applyTheme);
+</script>
 <style>
-:root{color-scheme:light dark;
+:root{color-scheme:light;
 --bg:#f9f9f9;--surface:#fff;--surface-2:#f9f9f9;--hover:#f3f3f3;--border:#ececec;--border-strong:#e3e3e3;
 --text:#171717;--text-2:#4e4e4e;--muted:#676767;--faint:#9b9b9b;
 --accent:#171717;
@@ -7511,7 +8040,7 @@ _PAGE_HTML = """<!doctype html>
 --tip-bg:#171717;--tip-text:#ececec;--tip-muted:#b4b4b4;
 --shadow:0 1px 2px rgba(0,0,0,.04),0 4px 16px rgba(0,0,0,.06);
 --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-@media(prefers-color-scheme:dark){:root{
+:root.dark{color-scheme:dark;
 --bg:#171717;--surface:#1e1e1e;--surface-2:#262626;--hover:#262626;--border:#2b2b2b;--border-strong:#333;
 --text:#ececec;--text-2:#cdcdcd;--muted:#9b9b9b;--faint:#676767;
 --accent:#ececec;
@@ -7520,7 +8049,7 @@ _PAGE_HTML = """<!doctype html>
 --ok:#4ade80;--ok-bg:rgba(34,197,94,.12);--warn:#fbbf24;--warn-bg:rgba(245,158,11,.1);--warn-border:rgba(245,158,11,.32);
 --info-bg:rgba(59,130,246,.14);--info:#93c5fd;
 --tip-bg:#333;
---shadow:0 1px 2px rgba(0,0,0,.3),0 8px 24px rgba(0,0,0,.35)}}
+--shadow:0 1px 2px rgba(0,0,0,.3),0 8px 24px rgba(0,0,0,.35)}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);
 font:14px/1.5 -apple-system,BlinkMacSystemFont,Inter,ui-sans-serif,system-ui,"Segoe UI",Roboto,Ubuntu,Cantarell,"Noto Sans",sans-serif,"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji";
@@ -7859,7 +8388,7 @@ const SECTIONS = [
    desc:'Notes others can still read stay.',
    tip:{keeps:'Kept when shared directly with a living user, an existing group or everyone.',deletes:'With this off, a note shared directly is deleted even while others still read it. Notes inside a kept folder stay either way.'}},
   {k:'delete_orphaned_folders',t:'chk',def:true,label:'Folders of deleted users',desc:'Chat folders whose owner account no longer exists.',
-   tip:{deletes:'Chat folders whose owner account no longer exists.',keeps:'Folders below a folder a living user owns, and shared ones while the toggle below is on.'}},
+   tip:{deletes:'Chat folders whose owner account no longer exists, and the memories filed in them.',keeps:'Folders below a folder a living user owns, and shared ones while the toggle below is on.'}},
   {k:'exempt_shared_orphaned_folders',t:'chk',def:true,parent:'delete_orphaned_folders',label:'↳ Keep shared ones',
    desc:'Shared folders stay, with their subfolders and the notes inside.',
    tip:{keeps:'Kept, subfolders included, when a living user, an existing group or a public grant can still access them, and so are deleted users’ notes inside them.',deletes:'With this off, they are deleted even while others still use them, and deleted users’ notes inside them are no longer kept.'}},
@@ -8154,7 +8683,7 @@ const SUMMARY_KEYS={
   'Orphaned file records':'orphaned_files','Orphaned upload files':'orphaned_uploads','Orphaned tools':'orphaned_tools',
   'Orphaned functions':'orphaned_functions','Orphaned prompts':'orphaned_prompts','Orphaned knowledge bases':'orphaned_knowledge_bases',
   'Old knowledge bases (age-based)':'old_knowledge_bases','Orphaned models':'orphaned_models','Orphaned notes':'orphaned_notes',
-  'Orphaned skills':'orphaned_skills','Orphaned folders':'orphaned_folders','Orphaned vector collections':'orphaned_vector_collections',
+  'Orphaned skills':'orphaned_skills','Orphaned folders':'orphaned_folders','Memories in deleted folders':'folder_memories','Orphaned vector collections':'orphaned_vector_collections',
   'Orphaned KB metadata embeddings':'orphaned_kb_metadata','Files with stale knowledge base embeddings':'stale_kb_files','Orphaned memories':'orphaned_memories','Old audio cache files':'audio_cache_files'
 };
 let previewRunId=null;

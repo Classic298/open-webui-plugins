@@ -19,7 +19,7 @@ Nearly every failure comes from breaking one of these. If something does not wor
 | # | Rule | Why |
 |---|------|-----|
 | 1 | **Turn on the `Vision` capability on your text-only model.** | Without it Open WebUI refuses the upload with *"Selected model(s) do not support image inputs"* — you would not even get as far as the filter. You are lying to the UI on purpose here: Vision Bridge is what makes the lie true. |
-| 2 | **Enable the filter on exactly the models that need it** (Admin Panel → Settings → Models → your model → Filters), **not globally.** | The filter's entire job is to remove images. Every model it runs on loses its images, so put it only on the text-only models that need rescuing — never on a real vision model. |
+| 2 | **Enable the filter on exactly the models that need it** (Settings → Models → your model → Filters), **not globally.** | The filter's entire job is to remove images. Every model it runs on loses its images, so put it only on the text-only models that need rescuing — never on a real vision model. |
 | 3 | **The `vision_model_id` you care about lives in the TOOL valves**, not in the filter — unless you use describe mode. | Two different files each have a valve with that name. See [Which valve goes where](#which-valve-goes-where). Filling in the wrong one is the single most common mistake. |
 | 4 | **Copy the model id exactly as Open WebUI shows it**, including any connection prefix (e.g. `Ionos .Qwen/Qwen3.5-397B-A17B`, not `Qwen3.5-397B`). | The id is matched 1:1. Anything else gives `Vision analysis failed: Model not found`. The provider's marketing name, the display name and the id are often three different strings. |
 | 5 | **The vision model must be usable by the person chatting**, not just by you. | A `Private` vision model is the classic "works on my admin account, broken for everyone else" report. Give it the same access as the text-only model (public, or the same group), and test once with a normal user account. |
@@ -76,7 +76,7 @@ The additional `analyze_terminal_image` tool is required for the **Open WebUI �
 
 | File | Type | Install location |
 |------|------|-----------------|
-| `filter.py` | Filter | Admin Panel → Functions |
+| `filter.py` | Filter | Settings → Functions (Admin Panel → Functions on 0.13.5 and older) |
 | `tool.py` | Tool | Workspace → Tools |
 
 ## Setup
@@ -84,7 +84,7 @@ The additional `analyze_terminal_image` tool is required for the **Open WebUI �
 ### 1. Install the Filter
 
 1. Copy the **entire** contents of `filter.py`.
-2. **Admin Panel → Functions → ➕** , paste, give it a name, **Save**.
+2. **Settings → Functions → ➕** (**Admin Panel → Functions** on Open WebUI 0.13.5 and older), paste, give it a name, **Save**.
 3. Make sure the function's toggle is **on** in the Functions list.
 
 > [!WARNING]
@@ -99,12 +99,12 @@ The additional `analyze_terminal_image` tool is required for the **Open WebUI �
 
 1. In **Workspace → Tools**, open the tool's **⚙️ valves**.
 2. Set `vision_model_id` to your **vision-capable** model's id.
-3. Get that id from **Admin Panel → Settings → Models**: find the model, and copy the id **character for character**, including any connection prefix. Nothing else — not the provider's page title, not the pretty display name.
+3. Get that id from **Settings → Models**: find the model, and copy the id **character for character**, including any connection prefix. Nothing else — not the provider's page title, not the pretty display name.
 4. Make sure that model is **not restricted** to you (rule 5).
 
 ### 4. Turn everything on for your text-only model
 
-**Admin Panel → Settings → Models → edit your text-only model**, then:
+**Settings → Models → edit your text-only model**, then:
 
 | Section | What to do |
 |---------|-----------|
@@ -155,7 +155,7 @@ Both files have a valve called `vision_model_id`. They are **not** the same thin
 
 | Valve | Default | Purpose |
 |-------|---------|---------|
-| `vision_model_id` | `""` | **Required.** The vision-capable model that actually looks at images. Must match the model id in Admin Panel → Settings → Models exactly. |
+| `vision_model_id` | `""` | **Required.** The vision-capable model that actually looks at images. Must match the model id in Settings → Models exactly. |
 | `default_query` | "Describe this image…" | Question used when the model calls either tool without one. |
 
 ## Two modes
@@ -171,9 +171,9 @@ Find your exact message in the left column.
 
 | What you see | What it means | Fix |
 |--------------|---------------|-----|
-| `Received an unhandled error from the upstream service` / `HTTP 500` in the logs | The image reached the text-only model. The filter did **not** run on this request. | The filter is not enabled **on that model** (Admin Panel → Settings → Models → your model → Filters). Enabling the function in the Functions list is not enough. Also check you edited the model you are actually chatting with — a workspace model and its base model are two different entries. |
+| `Received an unhandled error from the upstream service` / `HTTP 500` in the logs | The image reached the text-only model. The filter did **not** run on this request. | The filter is not enabled **on that model** (Settings → Models → your model → Filters). Enabling the function in the Functions list is not enough. Also check you edited the model you are actually chatting with — a workspace model and its base model are two different entries. |
 | `Selected model(s) do not support image inputs` (upload is blocked) | Open WebUI thinks the model cannot take images. | Tick **Vision** under the model's **Capabilities**. |
-| `Vision analysis failed: Model not found` | The id in the tool's `vision_model_id` does not match any model id on your instance. | Copy the id from Admin Panel → Settings → Models exactly, including any connection prefix (`Ionos .Qwen/…`). No trailing spaces, no display name, no provider docs name. |
+| `Vision analysis failed: Model not found` | The id in the tool's `vision_model_id` does not match any model id on your instance. | Copy the id from Settings → Models exactly, including any connection prefix (`Ionos .Qwen/…`). No trailing spaces, no display name, no provider docs name. |
 | `Vision Bridge is not configured: set a vision_model_id in the tool valves.` | The **tool's** valve is empty. | You probably put the model id in the **filter's** valve instead. See [Which valve goes where](#which-valve-goes-where). |
 | The model replies *"I cannot analyze images / I have no image recognition function"* | The tool is not available to the model, or the tool call returned an error the model then paraphrased. | Enable **Vision Bridge** under the model's **Tools**. Then re-check the tool's `vision_model_id`, and expand the tool call in the chat to read the real error. |
 | Works for you (admin), fails for your users | Something in the chain is not reachable for that user — most often a `Private` vision model. | Give the vision model the same access as the text-only model (public, or the same group), and confirm the user can select it themselves. Always re-test with a normal user account. |
@@ -193,7 +193,7 @@ For the on-demand flow, yes. The filter keeps the image out of the text-only mod
 <details>
 <summary><b>Should I enable the filter globally?</b></summary>
 
-No. The filter removes images from every request it touches, which is exactly what you want for a text-only model and exactly what you do not want for a real vision model. Enable it per model, on the text-only models that need it (Admin Panel → Settings → Models → your model → Filters). That is also why there is no "skip if the model is vision-capable" valve: it would have to be off in the one setup that matters — you have to mark your text-only model as vision-capable to let images in at all — so it only ever silently disabled the filter.
+No. The filter removes images from every request it touches, which is exactly what you want for a text-only model and exactly what you do not want for a real vision model. Enable it per model, on the text-only models that need it (Settings → Models → your model → Filters). That is also why there is no "skip if the model is vision-capable" valve: it would have to be off in the one setup that matters — you have to mark your text-only model as vision-capable to let images in at all — so it only ever silently disabled the filter.
 </details>
 
 <details>
@@ -205,7 +205,7 @@ Whatever you set as `vision_model_id` on the tool (for the on-demand flow) or on
 <details>
 <summary><b>Where exactly do I find the model id?</b></summary>
 
-**Admin Panel → Settings → Models**, then search for your vision model. The id is what the list and the model's edit page show — and if the connection has a prefix configured, that prefix is part of the id (`Ionos .Qwen/Qwen3.5-397B-A17B`). It is matched exactly, so copy and paste it rather than typing it.
+**Settings → Models**, then search for your vision model. The id is what the list and the model's edit page show — and if the connection has a prefix configured, that prefix is part of the id (`Ionos .Qwen/Qwen3.5-397B-A17B`). It is matched exactly, so copy and paste it rather than typing it.
 </details>
 
 <details>

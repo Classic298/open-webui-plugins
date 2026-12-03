@@ -17,7 +17,7 @@ AI-powered email drafting with an interactive Rich UI card embedded directly in 
 - Copy body as rich text
 - Download as `.eml` file
 - One-click send via `mailto:`
-- Autosave (requires *Allow Iframe Same-Origin Access*)
+- Autosave (requires *iframe Sandbox Allow Same Origin*)
 - Word and character count
 
 ## Components
@@ -29,16 +29,16 @@ AI-powered email drafting with an interactive Rich UI card embedded directly in 
 ## Setup
 
 1. Copy the contents of `tool.py`
-2. In Open WebUI, go to **Workspace → Tools → + Create New**
+2. In Open WebUI, go to **Workspace → Tools → +** (**Create** on Open WebUI 0.13.5 and older)
 3. Paste the code and click **Save**
-4. In Open WebUI, go to **Admin Panel → Settings → Models** and edit your model
+4. In Open WebUI, go to **Settings → Models** and edit your model
 5. Under **Tools**, enable the **Email Composer** tool (or enable it in the chat on demand)
 6. Check the model's **Function Calling** is **not** set to `Legacy` (Advanced Params). `Default` and `Native` both work, and `Default` has been native since Open WebUI `0.10.0`
 7. Save
 
 ### Optional
 
-- Enable **iframe Sandbox Allow Same Origin** in Settings → Interface **(for autosave support only - all other features work without it)**
+- Enable **iframe Sandbox Allow Same Origin** in **Settings → Preferences** (**Settings → Interface** on Open WebUI 0.13.5 and older) **(for autosave and for matching the Open WebUI theme - all other features work without it)**
 
 ## Usage
 

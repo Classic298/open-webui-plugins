@@ -3,9 +3,9 @@ title: Better Banners
 author: Classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
-version: 1.0.4
+version: 1.0.5
 required_open_webui_version: 0.11.3
-description: Shows the banners from Admin Panel → Settings → General → Banners in every chat, at the top of the page or right above the message input. Users can collapse the banners into a small pill and dismiss the dismissible ones, and both choices are remembered. Banner edits reach open tabs live, in each user's language. Inspired by Broadcast Toasts by G30.
+description: Shows the banners from Open WebUI's admin Banners settings in every chat, at the top of the page or right above the message input. Users can collapse the banners into a small pill and dismiss the dismissible ones, and both choices are remembered. Banner edits reach open tabs live, in each user's language. Inspired by Broadcast Toasts by G30.
 """
 
 import asyncio
@@ -197,17 +197,18 @@ async def reload_on_event(
         await reload_publish(app, False, f"function_{subject_id}")
 
     is_own = subject_id == RELOAD_FUNCTION_ID
-    if is_own and event_name == "function.disable_started":
+    # function.disable_started/enable_started: old names up to Open WebUI 0.13.5, remove them in a future version.
+    if is_own and event_name in ("function.disabling", "function.disable_started"):
         state["active"] = False
         state["disabled"] = True
         await reload_publish(app, False)
         return
-    if is_own and event_name == "function.enable_started":
+    if is_own and event_name in ("function.enabling", "function.enable_started"):
         state["disabled"] = False
     elif state.get("disabled"):
         # Events read the function list before is_active commits and still arrive.
         return
-    if is_own and event_name == "function.valves_updated":
+    if is_own and event_name in ("function.valves_updated", "function.updated"):
         await reload_publish(app, True)
 
     current = state.get("active") and state.get("exec_id") == RELOAD_EXEC_ID
@@ -417,8 +418,8 @@ LOADER_BLOCK_START = "// owui-better-banners:start"
 LOADER_BLOCK_END = "// owui-better-banners:end"
 
 BANNER_CSS = r"""
-#owui-better-banners{--obb-enter-y:-10px;--obb-collapse-y:-14px;--obb-surface:rgba(255,255,255,.78);--obb-text:#1f2937;--obb-muted:#6b7280;--obb-hover:rgba(0,0,0,.06);display:flex;flex-direction:column;gap:6px;box-sizing:border-box;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
-html.dark #owui-better-banners{--obb-surface:rgba(23,23,23,.72);--obb-text:#f3f4f6;--obb-muted:#9ca3af;--obb-hover:rgba(255,255,255,.08)}
+#owui-better-banners{--obb-enter-y:-10px;--obb-collapse-y:-14px;--obb-surface:color-mix(in oklab,var(--color-base-0,#fff) 80%,transparent);--obb-text:var(--color-base-700,#1f2937);--obb-muted:var(--color-base-500,#6b7280);--obb-hover:rgba(0,0,0,.06);display:flex;flex-direction:column;gap:6px;box-sizing:border-box;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
+html.dark #owui-better-banners{--obb-surface:color-mix(in oklab,color-mix(in oklab,var(--color-base-850,#171717) 55%,var(--color-base-900,#171717)) 90%,transparent);--obb-text:var(--color-base-100,#f3f4f6);--obb-muted:var(--color-base-400,#9ca3af);--obb-hover:rgba(255,255,255,.08)}
 #owui-better-banners[data-position="top"]{flex:none;width:100%;max-width:58rem;max-height:40vh;margin:calc(3rem - 4px) auto 0;padding:4px 8px}
 #owui-better-banners[data-position="bottom"]{--obb-enter-y:10px;--obb-collapse-y:14px;width:100%;max-height:40vh;margin:-4px 0 4px;padding:4px 0}
 .obb-banner,.obb-pill{pointer-events:auto;background:linear-gradient(color-mix(in srgb,var(--obb-accent) 10%,transparent),color-mix(in srgb,var(--obb-accent) 10%,transparent)),var(--obb-surface);-webkit-backdrop-filter:blur(18px) saturate(1.4);backdrop-filter:blur(18px) saturate(1.4);box-shadow:0 6px 20px -12px rgba(0,0,0,.25);color:var(--obb-text);font-size:.8125rem}
@@ -728,6 +729,10 @@ LOADER_SCRIPT = r"""
       }
       return;
     }
+    var input = CFG.position === 'top' && document.getElementById('message-input-container');
+    var inputColumn = input && input.closest('.mx-auto');
+    // Widescreen widens the input's column, so the top banners follow it.
+    if (inputColumn) root.style.maxWidth = inputColumn.classList.contains('max-w-full') ? 'none' : '';
     var misplaced = root.parentNode !== target.parent || (target.before && root.nextSibling !== target.before);
     if (misplaced) target.parent.insertBefore(root, target.before);
   }

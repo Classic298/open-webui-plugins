@@ -3,7 +3,7 @@ title: Vision Bridge
 author: Classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
-version: 1.1.1
+version: 1.1.2
 description: Let a text-only model handle images without core changes: strips each image in the request to a file-id marker (pair with the Vision Bridge tool for chat and Open Terminal images), or in describe mode swaps it for a text description.
 """
 
@@ -164,6 +164,8 @@ class Filter:
         if not data_urls:
             return
 
+        # Open WebUI's file list is for the model, not the saved message.
+        file_context = texts.pop(0) if texts and texts[0].startswith("<attached_files>\n") else ""
         user_text = "\n\n".join(t for t in texts if t).strip()
         await status(f"Analyzing {len(data_urls)} image(s) with {self.valves.vision_model_id}…")
         try:
@@ -178,7 +180,7 @@ class Filter:
         except Exception as e:
             log.exception("Vision Bridge analysis failed")
             # Keep the image: a failed analysis must not consume it.
-            target["content"] = f"{user_text}\n\n[image analysis failed: {e}]".strip()
+            target["content"] = file_context + f"{user_text}\n\n[image analysis failed: {e}]".strip()
             await status("Image analysis failed", done=True)
             return
 
@@ -186,7 +188,7 @@ class Filter:
         skipped = image_count - len(data_urls)
         if skipped:
             merged += f"\n\n[{skipped} further image(s) attached — not sent to this model.]"
-        target["content"] = merged
+        target["content"] = file_context + merged
         await status("Done", done=True)
 
         # Purge only when every image was described (_persist drops all of the message's images).

@@ -3,9 +3,9 @@ title: Interface Defaults
 author: Classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
-version: 1.4.1
+version: 1.4.2
 required_open_webui_version: 0.11.3
-description: Companion to Admin Panel → Settings → General → Default Interface Settings. Adds the two things that page has no button for - force every existing user onto the configured defaults, and factory-reset the whole instance - plus defaults for the user settings that page does not reach (notifications, keyboard shortcuts, memory, personal system prompt, speech/voice).
+description: Companion to Open WebUI's Default Interface Settings page. Adds the two things that page has no button for - force every existing user onto the configured defaults, and factory-reset the whole instance - plus defaults for the user settings that page does not reach (notifications, keyboard shortcuts, memory, personal system prompt, speech/voice).
 """
 
 import asyncio
@@ -45,19 +45,22 @@ OWNED_CONFIG_KEY = "ui.interface_defaults_managed_paths"
 # Valve descriptions are rendered as markdown, so this becomes a real link.
 # Absolute when WEBUI_URL is set, so it still points somewhere useful when Open
 # WebUI is served under a reverse-proxy sub-path.
-ADMIN_PAGE = (os.environ.get("WEBUI_URL") or "").rstrip("/") + "/admin/settings/general"
+ADMIN_PAGE = (os.environ.get("WEBUI_URL") or "").rstrip(
+    "/"
+) + "/admin/settings/interface"
 ADMIN_LINK = (
-    f"[Admin Panel → Settings → General → Default Interface Settings]({ADMIN_PAGE})"
+    f"[Settings → Interface → Default Interface Settings]({ADMIN_PAGE}) "
+    "(Admin Panel → Settings → General on Open WebUI 0.13.5 and older)"
 )
 
 TRIGGERS = ("apply_defaults_to_all_users", "reset_all_users_to_factory")
 NON_UI = TRIGGERS + ("bulk_users_per_second",)
 
 # Every settings.ui path the native Default Interface Settings editor renders.
-# A factory reset clears exactly these (plus EXTRA_PATHS below). settings.ui also
-# holds a user's advanced model parameters, direct connections, tool servers,
-# terminal servers, pinned models and default model, which are not interface
-# options and are never touched.
+# A factory reset clears exactly these (plus EXTRA_PATHS and RESET_ONLY_PATHS
+# below). settings.ui also holds a user's advanced model parameters, direct
+# connections, tool servers, terminal servers, pinned models and default model,
+# which are not interface options and are never touched.
 NATIVE_INTERFACE_PATHS = (
     ("autoFollowUps",),
     ("autoTags",),
@@ -67,6 +70,7 @@ NATIVE_INTERFACE_PATHS = (
     ("chatFadeStreamingText",),
     ("chatHoverPreview",),
     ("collapseCodeBlocks",),
+    ("collapseIntermediateSteps",),
     ("copyFormatted",),
     ("ctrlEnterToSend",),
     ("defaultUploadContext",),
@@ -91,6 +95,8 @@ NATIVE_INTERFACE_PATHS = (
     ("keepFollowUpPrompts",),
     ("landingPageMode",),
     ("largeTextAsFile",),
+    ("machineFileDisplay",),
+    ("machinePreviewAllowSameOrigin",),
     ("promptAutocomplete",),
     ("regenerateMenu",),
     ("renderMarkdownInAssistantMessages",),
@@ -106,6 +112,7 @@ NATIVE_INTERFACE_PATHS = (
     ("showFilesOnTerminalSelect",),
     ("showFloatingActionButtons",),
     ("showFormattingToolbar",),
+    ("showInputSelections",),
     ("showUpdateToast",),
     ("showUsername",),
     ("splitLargeChunks",),
@@ -140,6 +147,13 @@ EXTRA_PATHS = {
     "speech_playback_speed": ("audio", "tts", "playbackRate"),
     "allow_non_local_voices": ("audio", "tts", "nonLocalVoices"),
 }
+
+RESET_ONLY_PATHS = (
+    ("notificationSoundType",),
+    ("audio", "tts", "engine"),
+    ("audio", "tts", "engineConfig"),
+    ("audio", "tts", "defaultVoice"),
+)
 
 USER_CHUNK = 100
 
@@ -284,7 +298,8 @@ class Event:
                 "**Deletes every interface setting from every user, and it ignores "
                 "your configuration.** Every setting the admin page lists, plus the "
                 "extra ones below, is removed from each user, including the ones you "
-                "never configured.\n\n"
+                "never configured. So are the notification sound style and the "
+                "text-to-speech engine.\n\n"
                 "Nothing is written in its place. **Users end up owning no interface "
                 "settings at all**, so they fall back to whatever you set in "
                 f"{ADMIN_LINK}, and to Open WebUI's built-ins everywhere you set "
@@ -344,7 +359,7 @@ class Event:
         keyboard_shortcuts: bool = Field(
             default=True,
             title="Keyboard Shortcuts",
-            description="`Settings → Keyboard shortcuts`. Enable shortcuts and the hotkey hints shown in the UI.",
+            description="`Settings → Keyboard`. Enable shortcuts and the hotkey hints shown in the UI.",
         )
         memory: bool = Field(
             default=False,
@@ -355,7 +370,8 @@ class Event:
             default="",
             title="System Prompt",
             description=(
-                "`Settings → General`. The personal system prompt every user starts "
+                "`Settings → Profile → Advanced` (`Settings → General` on Open WebUI "
+                "0.13.5 and older). The personal system prompt every user starts "
                 "with. This is the *user-level* prompt, so a model's own system prompt "
                 "still applies on top of it.\n\n"
                 "---\n\n"
@@ -382,7 +398,7 @@ class Event:
         speech_to_text_engine: Literal["", "web"] = Field(
             default="",
             title="Speech-to-Text Engine",
-            description="`Settings → Audio`. Blank uses the engine configured in `Admin Panel → Settings → Audio`. `web` uses the browser's own recognition.",
+            description="`Settings → Audio`. Blank uses the engine set in the admin `Audio` settings. `web` uses the browser's own recognition.",
         )
         speech_to_text_language: str = Field(
             default="",
@@ -504,17 +520,22 @@ class Event:
             after = ids[-1]
 
     async def _clear_user(self, user_id: str, mask: dict) -> bool:
-        from open_webui.models.users import Users
+        from open_webui.internal.db import get_async_db_context
+        from open_webui.models.users import User
 
-        user = await Users.get_user_by_id(user_id)
-        if not user:
-            return False
-        settings = user.settings.model_dump() if user.settings else {}
-        ui = settings.get("ui") or {}
-        stripped = _subtract(ui, mask)
-        if stripped == ui:
-            return False  # nothing of ours present: skip the write and its race window
-        await Users.update_user_settings_by_id(user_id, {"ui": stripped})
+        # Written directly: Users.update_user_settings_by_id keeps ui keys left out.
+        async with get_async_db_context() as db:
+            user = await db.get(User, user_id)
+            if not user:
+                return False
+            settings = user.settings or {}
+            ui = settings.get("ui") or {}
+            stripped = _subtract(ui, mask)
+            # nothing of ours present: skip the write and its race window
+            if stripped == ui:
+                return False
+            user.settings = {**settings, "ui": stripped}
+            await db.commit()
         return True
 
     async def _write_user(self, user_id: str, defaults: dict) -> bool:
@@ -611,7 +632,9 @@ class Event:
 
         if do_reset:
             mask = _mask_from_paths(
-                list(NATIVE_INTERFACE_PATHS) + list(EXTRA_PATHS.values())
+                list(NATIVE_INTERFACE_PATHS)
+                + list(EXTRA_PATHS.values())
+                + list(RESET_ONLY_PATHS)
             )
             _spawn(self._bulk(mask, rate, "factory reset", write=False))
             return
