@@ -197,12 +197,13 @@ async def reload_on_event(
         await reload_publish(app, False, f"function_{subject_id}")
 
     is_own = subject_id == RELOAD_FUNCTION_ID
-    if is_own and event_name == "function.disable_started":
+    # function.disable_started/enable_started: old names up to Open WebUI 0.13.5, remove them in a future version.
+    if is_own and event_name in ("function.disabling", "function.disable_started"):
         state["active"] = False
         state["disabled"] = True
         await reload_publish(app, False)
         return
-    if is_own and event_name == "function.enable_started":
+    if is_own and event_name in ("function.enabling", "function.enable_started"):
         state["disabled"] = False
     elif state.get("disabled"):
         # Events read the function list before is_active commits and still arrive.
