@@ -5315,7 +5315,17 @@ async def delete_inactive_users(
                         # Like the admin delete: drops live sessions, notifies webhooks
                         try:
                             await publish_event(
-                                _STATE["app"],
+                                Request(
+                                    {
+                                        "type": "http",
+                                        "method": "GET",
+                                        "path": "/internal",
+                                        "query_string": b"",
+                                        "headers": [],
+                                        "scheme": "http",
+                                        "app": _STATE["app"],
+                                    }
+                                ),
                                 EVENTS.USER_DELETED,
                                 subject_id=user.id,
                                 source="prune",
