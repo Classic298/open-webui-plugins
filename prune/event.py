@@ -7079,6 +7079,10 @@ def _sanitize_manual_form(body: dict) -> dict:
     return out
 
 
+def _without_load_suffix(module_name: str) -> str:
+    return re.sub(r"_[0-9a-f]{32}$", "", module_name)
+
+
 def mount_routes(app, settings: dict):
     from open_webui.utils.auth import get_admin_user, bearer_security
 
@@ -7091,10 +7095,10 @@ def mount_routes(app, settings: dict):
     stale = [
         r
         for r in app.router.routes
-        if getattr(r, "path", None) == prefix
-        or str(getattr(r, "path", "")).startswith(prefix + "/")
         # never Open WebUI's own routes, e.g. with a route_prefix of /api
-        if hasattr(r, "endpoint") and r.endpoint.__module__ == __name__
+        if hasattr(r, "endpoint")
+        and _without_load_suffix(r.endpoint.__module__)
+        == _without_load_suffix(__name__)
     ]
     if stale:
         # Module was re-executed (in-place code update). Starlette can't swap a
