@@ -8007,8 +8007,19 @@ _PAGE_HTML = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>Prune - Open WebUI</title>
+<script>
+// Open WebUI's 'her' theme is light
+const systemDark=matchMedia('(prefers-color-scheme: dark)');
+const applyTheme=()=>{
+  const theme=localStorage.theme||'system';
+  const isDark=theme==='system'?systemDark.matches:theme!=='light'&&theme!=='her';
+  document.documentElement.classList.toggle('dark',isDark);
+};
+applyTheme();
+systemDark.addEventListener('change',applyTheme);
+</script>
 <style>
-:root{color-scheme:light dark;
+:root{color-scheme:light;
 --bg:#f9f9f9;--surface:#fff;--surface-2:#f9f9f9;--hover:#f3f3f3;--border:#ececec;--border-strong:#e3e3e3;
 --text:#171717;--text-2:#4e4e4e;--muted:#676767;--faint:#9b9b9b;
 --accent:#171717;
@@ -8019,7 +8030,7 @@ _PAGE_HTML = """<!doctype html>
 --tip-bg:#171717;--tip-text:#ececec;--tip-muted:#b4b4b4;
 --shadow:0 1px 2px rgba(0,0,0,.04),0 4px 16px rgba(0,0,0,.06);
 --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-@media(prefers-color-scheme:dark){:root{
+:root.dark{color-scheme:dark;
 --bg:#171717;--surface:#1e1e1e;--surface-2:#262626;--hover:#262626;--border:#2b2b2b;--border-strong:#333;
 --text:#ececec;--text-2:#cdcdcd;--muted:#9b9b9b;--faint:#676767;
 --accent:#ececec;
@@ -8028,7 +8039,7 @@ _PAGE_HTML = """<!doctype html>
 --ok:#4ade80;--ok-bg:rgba(34,197,94,.12);--warn:#fbbf24;--warn-bg:rgba(245,158,11,.1);--warn-border:rgba(245,158,11,.32);
 --info-bg:rgba(59,130,246,.14);--info:#93c5fd;
 --tip-bg:#333;
---shadow:0 1px 2px rgba(0,0,0,.3),0 8px 24px rgba(0,0,0,.35)}}
+--shadow:0 1px 2px rgba(0,0,0,.3),0 8px 24px rgba(0,0,0,.35)}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--text);
 font:14px/1.5 -apple-system,BlinkMacSystemFont,Inter,ui-sans-serif,system-ui,"Segoe UI",Roboto,Ubuntu,Cantarell,"Noto Sans",sans-serif,"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji";
