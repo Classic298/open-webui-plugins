@@ -85,7 +85,7 @@ With several Open WebUI containers or workers, a change to your plugin does not 
 - **Changing valves:** the same. Other containers keep the old settings until their next event.
 - **Disabling the plugin:** the other containers never find out. A disabled plugin gets no events there, so its fragment keeps being served until that container restarts.
 
-The optional [`live_reload.py`](live_reload.py) add-on makes all three reach every container within a second. Whenever the plugin loads, is disabled or enabled, or has its valves saved, it tells every other container over Redis. Each one then loads the new code if its copy differs from the database, picks up the new valves and switches the fragment off or on to match. A code update needs no build number. [Better Banners](../better-banners/) uses it.
+The optional [`live_reload.py`](live_reload.py) add-on makes all three reach every container within a second. Whenever the plugin loads, is disabled or enabled, or has its code or valves saved, it tells every other container over Redis. Each one then loads the new code if its copy differs from the database, picks up the new valves and switches the fragment off or on to match. A code update needs no build number. [Better Banners](../better-banners/) uses it.
 
 Without Redis the add-on does nothing extra. It needs Open WebUI 0.11.0 or newer.
 

@@ -208,7 +208,7 @@ async def reload_on_event(
     elif state.get("disabled"):
         # Events read the function list before is_active commits and still arrive.
         return
-    if is_own and event_name == "function.valves_updated":
+    if is_own and event_name in ("function.valves_updated", "function.updated"):
         await reload_publish(app, True)
 
     current = state.get("active") and state.get("exec_id") == RELOAD_EXEC_ID
