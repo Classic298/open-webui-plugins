@@ -38,7 +38,7 @@ AI-powered email drafting with an interactive Rich UI card embedded directly in 
 
 ### Optional
 
-- Enable **iframe Sandbox Allow Same Origin** in Settings → Interface **(for autosave support only - all other features work without it)**
+- Enable **iframe Sandbox Allow Same Origin** in Settings → Interface **(for autosave and for matching the Open WebUI theme - all other features work without it)**
 
 ## Usage
 
