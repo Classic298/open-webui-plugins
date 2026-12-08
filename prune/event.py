@@ -3,7 +3,7 @@ title: Prune
 author: classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298/prune-open-webui
-version: 0.12.10
+version: 0.12.11
 required_open_webui_version: 0.14.0
 description: Automatic, throttled database and storage cleanup. Configure retention via Valves (0 = disabled); pruning runs event-driven on one worker only, throttled so a live instance stays responsive.
 """
@@ -8595,7 +8595,7 @@ def asset_register(
 # manual admin UI + API (same deletion engine as the automatic passes)
 # ============================================================================
 
-PLUGIN_VERSION = "0.12.10"
+PLUGIN_VERSION = "0.12.11"
 MAX_RUN_LOG_LINES = 4000
 MAX_RUNS_KEPT = 20
 
@@ -9378,13 +9378,19 @@ def mount_routes(app, settings: dict):
     # __PREFIX__ resolves to a fixed value for this router's life, so substitute
     # once here rather than rescanning the multi-KB template on every page load.
     page_html = _PAGE_HTML.replace("__PREFIX__", prefix)
+    own_mod = _without_load_suffix(__name__)
     stale = [
         r
         for r in app.router.routes
         # never Open WebUI's own routes, e.g. with a route_prefix of /api
-        if hasattr(r, "endpoint")
-        and _without_load_suffix(r.endpoint.__module__)
-        == _without_load_suffix(__name__)
+        if getattr(r, "_owui_prune_route", False)
+        or any(
+            hasattr(sub, "endpoint")
+            and _without_load_suffix(sub.endpoint.__module__) == own_mod
+            for sub in (
+                getattr(getattr(r, "original_router", None), "routes", None) or (r,)
+            )
+        )
     ]
     if stale:
         # Module was re-executed (in-place code update). Starlette can't swap a
@@ -9617,6 +9623,8 @@ def mount_routes(app, settings: dict):
     # the startup event land after it and get shadowed. Move ours ahead of it.
     routes = app.router.routes
     added = routes[before:]
+    for r in added:
+        setattr(r, "_owui_prune_route", True)
     spa_i = next(
         (
             i
