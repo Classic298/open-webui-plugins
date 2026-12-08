@@ -3,7 +3,7 @@ title: Prune
 author: classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298/prune-open-webui
-version: 0.12.9
+version: 0.12.10
 required_open_webui_version: 0.14.0
 description: Automatic, throttled database and storage cleanup. Configure retention via Valves (0 = disabled); pruning runs event-driven on one worker only, throttled so a live instance stays responsive.
 """
@@ -8574,7 +8574,7 @@ def asset_register(
 # manual admin UI + API (same deletion engine as the automatic passes)
 # ============================================================================
 
-PLUGIN_VERSION = "0.12.9"
+PLUGIN_VERSION = "0.12.10"
 MAX_RUN_LOG_LINES = 4000
 MAX_RUNS_KEPT = 20
 
@@ -10764,11 +10764,16 @@ async function pollRun(id){
     showProgress(r.status==='running'?(r.progress||{}):null,r.mode);
     if(!isPreview){
       document.getElementById('runCard').style.display='';
-      document.getElementById('runId').textContent=id;
+      const runId=document.getElementById('runId');
+      const isNewRun=runId.textContent!==id;
+      runId.textContent=id;
       const b=document.getElementById('runStatus');
       b.textContent=r.status;b.className='badge '+(r.status==='done'?'ok':r.status);
       const pre=document.getElementById('runLog');
-      pre.textContent=r.log.join('\\n');pre.scrollTop=pre.scrollHeight;
+      const atBottom=isNewRun||pre.scrollHeight-pre.scrollTop-pre.clientHeight<=8;
+      const logText=r.log.join('\\n');
+      if(pre.textContent!==logText)pre.textContent=logText;
+      if(atBottom)pre.scrollTop=pre.scrollHeight;
     }
     if(r.status==='running'){setTimeout(()=>pollRun(id),1000);return;}
     setBusy(false);
