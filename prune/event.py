@@ -3,7 +3,7 @@ title: Prune
 author: classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298/prune-open-webui
-version: 0.12.5
+version: 0.12.6
 required_open_webui_version: 0.14.0
 description: Automatic, throttled database and storage cleanup. Configure retention via Valves (0 = disabled); pruning runs event-driven on one worker only, slowly, so a live instance stays responsive.
 """
@@ -3625,7 +3625,8 @@ async def get_all_user_ids() -> Set[str]:
                 rows = result.fetchmany(5000)
                 if not rows:
                     break
-                await _scan_pace(len(rows))
+                _raise_if_cancelled()
+                await asyncio.sleep(0)
                 for (uid,) in rows:
                     ids.add(str(uid))
         return ids
@@ -3639,6 +3640,7 @@ async def get_user_activity_rows() -> Tuple[
     """Return ([(id, role, last_active_at)], primary_admin_id) in one unordered sequential scan."""
 
     async def _scan():
+        t0 = time.perf_counter()
         users = []
         primary_admin_id: Optional[str] = None
         earliest_created: Optional[int] = None
@@ -3650,7 +3652,8 @@ async def get_user_activity_rows() -> Tuple[
                 rows = result.fetchmany(5000)
                 if not rows:
                     break
-                await _scan_pace(len(rows))
+                _raise_if_cancelled()
+                await asyncio.sleep(0)
                 for uid, role, last_active_at, created_at in rows:
                     uid_str = str(uid)
                     users.append((uid_str, role, last_active_at))
@@ -3659,6 +3662,7 @@ async def get_user_activity_rows() -> Tuple[
                     ):
                         earliest_created = created_at
                         primary_admin_id = uid_str
+        log.info(f"Loaded {len(users)} users in {time.perf_counter() - t0:.2f}s")
         return users, primary_admin_id
 
     return await retry_on_db_lock(_scan)
@@ -3923,7 +3927,8 @@ async def _scan_file_metadata(grace_hours: int) -> dict:
             rows = result.fetchmany(5000)
             if not rows:
                 break
-            await _scan_pace(len(rows))
+            _raise_if_cancelled()
+            await asyncio.sleep(0)
             for fid, path, created_at, updated_at in rows:
                 fid_str = str(fid)
                 all_ids.add(fid_str)
@@ -6141,7 +6146,8 @@ async def get_active_file_ids(
                     rows = result.fetchmany(5000)
                     if not rows:
                         break
-                    await _scan_pace(len(rows))
+                    _raise_if_cancelled()
+                    await asyncio.sleep(0)
                     _prog_tick(len(rows))
                     for kb_id, file_id in rows:
                         kf_count += 1
@@ -6185,7 +6191,8 @@ async def get_active_file_ids(
                     rows = result.fetchmany(5000)
                     if not rows:
                         break
-                    await _scan_pace(len(rows))
+                    _raise_if_cancelled()
+                    await asyncio.sleep(0)
                     _prog_tick(len(rows))
                     for (file_id,) in rows:
                         chat_file_count += 1
@@ -6223,7 +6230,8 @@ async def get_active_file_ids(
                     rows = result.fetchmany(5000)
                     if not rows:
                         break
-                    await _scan_pace(len(rows))
+                    _raise_if_cancelled()
+                    await asyncio.sleep(0)
                     _prog_tick(len(rows))
                     for (file_id,) in rows:
                         file_id_str = str(file_id) if file_id else None
@@ -8446,7 +8454,7 @@ def asset_register(
 # manual admin UI + API (same deletion engine as the automatic passes)
 # ============================================================================
 
-PLUGIN_VERSION = "0.12.5"
+PLUGIN_VERSION = "0.12.6"
 MAX_RUN_LOG_LINES = 4000
 MAX_RUNS_KEPT = 20
 
