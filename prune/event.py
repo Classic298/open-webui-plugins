@@ -3,7 +3,7 @@ title: Prune
 author: classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298/prune-open-webui
-version: 0.12.8
+version: 0.12.9
 required_open_webui_version: 0.14.0
 description: Automatic, throttled database and storage cleanup. Configure retention via Valves (0 = disabled); pruning runs event-driven on one worker only, throttled so a live instance stays responsive.
 """
@@ -6494,129 +6494,144 @@ async def get_active_file_ids(
             # Cap SQL unnest fan-out when many non-UUID ids remain
             if len(remaining_odd) <= 500:
                 try:
-                    async with get_async_db() as db:
-                        if db.get_bind().dialect.name == "postgresql":
-                            total = await _count_rows(db, ChatMessage)
+                    async with get_async_db() as snap_db:
+                        if snap_db.get_bind().dialect.name == "postgresql":
+                            iso_sql = text(
+                                "SET TRANSACTION ISOLATION LEVEL "
+                                "REPEATABLE READ READ ONLY"
+                            )
+                            await snap_db.execute(iso_sql)
+                            total = await _count_rows(snap_db, ChatMessage)
                             _prog_stage("Scanning chat messages", total)
-                            col_casts = ", ".join(
-                                f"{col.name}::text" for col in chat_message_cols
-                            )
-                            non_null_sql = " OR ".join(
-                                f"{col.name} IS NOT NULL" for col in chat_message_cols
-                            )
-                            window_size = 10000
-
-                            async def _run_pg_window(
-                                where_sql: str, params: dict
-                            ) -> None:
-                                query_params = {
-                                    **params,
-                                    "hash_re": HASH_BASED_COLLECTION_REF_PATTERN.pattern,
-                                }
-                                selects = [
-                                    "SELECT DISTINCT 'hash' AS kind, "
-                                    "(regexp_matches(blob, :hash_re, 'g'))[1] AS val "
-                                    "FROM combined WHERE blob LIKE '%\"collection_name\"%'"
-                                ]
-                                if len(remaining_ids) > len(remaining_odd):
-                                    query_params["uuid_re"] = (
-                                        UUID_ANYWHERE_PATTERN.pattern
+                            block_count = (
+                                await snap_db.execute(
+                                    text(
+                                        "SELECT (pg_relation_size('chat_message') / "
+                                        "current_setting('block_size')::bigint)::bigint"
                                     )
-                                    selects.append(
-                                        "SELECT DISTINCT 'file' AS kind, "
-                                        "(regexp_matches(blob, :uuid_re, 'g'))[1] AS val "
-                                        "FROM combined WHERE blob LIKE '%-%-%-%-%'"
-                                    )
-                                odd_map: dict[str, list[str]] = {}
-                                for odd_id in remaining_odd:
-                                    odd_map.setdefault(odd_id, []).append(odd_id)
-                                    escaped = json.dumps(odd_id)[1:-1]
-                                    if escaped != odd_id:
-                                        odd_map.setdefault(escaped, []).append(odd_id)
-                                if odd_map:
-                                    query_params["odd_ids"] = list(odd_map)
-                                    selects.append(
-                                        "SELECT DISTINCT 'file' AS kind, o AS val "
-                                        "FROM combined, unnest(:odd_ids) AS o "
-                                        "WHERE strpos(blob, o) > 0"
-                                    )
-                                sql = (
-                                    f"WITH combined AS MATERIALIZED ("
-                                    f"  SELECT concat_ws(' ', {col_casts}) AS blob "
-                                    f"  FROM chat_message "
-                                    f"  WHERE {where_sql} AND ({non_null_sql})"
-                                    f") {' UNION ALL '.join(selects)}"
                                 )
-                                stmt = text(sql)
-                                if odd_map:
-                                    stmt = stmt.bindparams(
-                                        bindparam("odd_ids", type_=PG_ARRAY(Text))
+                            ).scalar() or 0
+                            values_sql = ", ".join(
+                                f"(chat_message.{col.name}::text)"
+                                for col in chat_message_cols
+                            )
+                            page_step = 4096
+                            chunks: list[tuple[str, int]] = []
+                            for start_block in range(0, block_count, page_step):
+                                end_block = min(start_block + page_step, block_count)
+                                est_rows = (
+                                    int(total * (end_block - start_block) / block_count)
+                                    if total is not None
+                                    else page_step
+                                )
+                                chunks.append(
+                                    (
+                                        f"chat_message.ctid >= '({start_block},0)'::tid "
+                                        f"AND chat_message.ctid < '({end_block},0)'::tid",
+                                        est_rows,
                                     )
-                                rows = (await db.execute(stmt, query_params)).fetchall()
-                                for kind, val in rows:
-                                    if not val:
-                                        continue
-                                    val_str = str(val)
-                                    if kind == "file":
-                                        for matched_id in odd_map.get(
-                                            val_str, (val_str,)
-                                        ):
-                                            if matched_id in remaining_ids:
-                                                active_file_ids.add(matched_id)
-                                                remaining_ids.discard(matched_id)
-                                                remaining_odd.discard(matched_id)
-                                    else:
-                                        hash_based_collections.add(val_str)
+                                )
+                            if not chunks:
+                                chunks.append(("chat_message.ctid >= '(0,0)'::tid", 0))
 
-                            prev_hi = None
-                            while True:
-                                if prev_hi is None:
-                                    hi_row = (
-                                        await db.execute(
-                                            text(
-                                                "SELECT created_at FROM chat_message "
-                                                "WHERE created_at IS NOT NULL "
-                                                "ORDER BY created_at LIMIT 1 OFFSET :off"
-                                            ),
-                                            {"off": window_size},
-                                        )
-                                    ).first()
-                                else:
-                                    hi_row = (
-                                        await db.execute(
-                                            text(
-                                                "SELECT created_at FROM chat_message "
-                                                "WHERE created_at > :prev_hi "
-                                                "ORDER BY created_at LIMIT 1 OFFSET :off"
-                                            ),
-                                            {"prev_hi": prev_hi, "off": window_size},
-                                        )
-                                    ).first()
-                                hi = hi_row[0] if hi_row else None
-                                if prev_hi is None and hi is not None:
-                                    await _run_pg_window(
-                                        "created_at IS NOT NULL AND created_at <= :hi",
-                                        {"hi": hi},
-                                    )
-                                elif prev_hi is not None and hi is not None:
-                                    await _run_pg_window(
-                                        "created_at > :prev_hi AND created_at <= :hi",
-                                        {"prev_hi": prev_hi, "hi": hi},
-                                    )
-                                elif prev_hi is not None:
-                                    await _run_pg_window(
-                                        "created_at > :prev_hi",
-                                        {"prev_hi": prev_hi},
-                                    )
-                                else:
-                                    await _run_pg_window("created_at IS NOT NULL", {})
-                                _prog_tick(window_size)
-                                await _scan_pace(window_size)
-                                if hi is None:
-                                    break
-                                prev_hi = hi
+                            chunk_iter = iter(chunks)
+                            pace_lock = asyncio.Lock()
 
-                            await _run_pg_window("created_at IS NULL", {})
+                            async def _run_chunks(worker_db: AsyncSession) -> None:
+                                for where_tid, est_rows in chunk_iter:
+                                    _raise_if_cancelled()
+                                    query_params: dict[str, Any] = {
+                                        "hash_re": HASH_BASED_COLLECTION_REF_PATTERN.pattern,
+                                    }
+                                    selects = [
+                                        "SELECT 'hash' AS kind, "
+                                        "(regexp_matches(v.txt, :hash_re, 'g'))[1] AS val "
+                                        "WHERE strpos(v.txt, '\"collection_name\"') > 0"
+                                    ]
+                                    if len(remaining_ids) > len(remaining_odd):
+                                        query_params["uuid_re"] = (
+                                            UUID_ANYWHERE_PATTERN.pattern
+                                        )
+                                        selects.append(
+                                            "SELECT 'file' AS kind, "
+                                            "(regexp_matches(v.txt, :uuid_re, 'g'))[1] AS val "
+                                            "WHERE v.txt LIKE '%-%-%-%-%'"
+                                        )
+                                    odd_map: dict[str, list[str]] = {}
+                                    for odd_id in remaining_odd:
+                                        odd_map.setdefault(odd_id, []).append(odd_id)
+                                        escaped = json.dumps(odd_id)[1:-1]
+                                        if escaped != odd_id:
+                                            odd_map.setdefault(escaped, []).append(
+                                                odd_id
+                                            )
+                                    if odd_map:
+                                        query_params["odd_ids"] = list(odd_map)
+                                        selects.append(
+                                            "SELECT 'file' AS kind, o AS val "
+                                            "FROM unnest(:odd_ids) AS o "
+                                            "WHERE strpos(v.txt, o) > 0"
+                                        )
+                                    sql = (
+                                        f"SELECT DISTINCT m.kind, m.val "
+                                        f"FROM chat_message "
+                                        f"CROSS JOIN LATERAL (VALUES {values_sql}) AS v(txt) "
+                                        f"CROSS JOIN LATERAL ({' UNION ALL '.join(selects)}) AS m "
+                                        f"WHERE {where_tid} AND v.txt IS NOT NULL"
+                                    )
+                                    stmt = text(sql)
+                                    if odd_map:
+                                        stmt = stmt.bindparams(
+                                            bindparam("odd_ids", type_=PG_ARRAY(Text))
+                                        )
+                                    rows = (
+                                        await worker_db.execute(stmt, query_params)
+                                    ).fetchall()
+                                    for kind, val in rows:
+                                        if not val:
+                                            continue
+                                        val_str = str(val)
+                                        if kind == "file":
+                                            for matched_id in odd_map.get(
+                                                val_str, (val_str,)
+                                            ):
+                                                if matched_id in remaining_ids:
+                                                    active_file_ids.add(matched_id)
+                                                    remaining_ids.discard(matched_id)
+                                                    remaining_odd.discard(matched_id)
+                                        else:
+                                            hash_based_collections.add(val_str)
+                                    if est_rows:
+                                        _prog_tick(est_rows)
+                                    async with pace_lock:
+                                        await _scan_pace(est_rows)
+
+                            if len(chunks) == 1:
+                                await _run_chunks(snap_db)
+                            else:
+                                snapshot_id = (
+                                    await snap_db.execute(
+                                        text("SELECT pg_export_snapshot()")
+                                    )
+                                ).scalar()
+                                snap_sql = text(
+                                    f"SET TRANSACTION SNAPSHOT '{snapshot_id}'"
+                                )
+
+                                async def _peer_worker() -> None:
+                                    async with get_async_db() as peer_db:
+                                        await peer_db.execute(iso_sql)
+                                        await peer_db.execute(snap_sql)
+                                        await _run_chunks(peer_db)
+
+                                extra_workers = min(3, len(chunks) - 1)
+                                try:
+                                    async with asyncio.TaskGroup() as task_group:
+                                        task_group.create_task(_run_chunks(snap_db))
+                                        for _ in range(extra_workers):
+                                            task_group.create_task(_peer_worker())
+                                except* PruneCancelled:
+                                    raise PruneCancelled()
                             pg_scanned = True
                 except PruneCancelled:
                     raise
@@ -8156,7 +8171,7 @@ async def run_prune(form_data: PruneDataForm) -> dict:
 # ===========================================================================
 RELOAD_STATE_ATTR = "_owui_live_reload"  # {key: {active, exec_id, listener, impl}}
 # Bump when the listener changes: a newer copy replaces a running listener.
-RELOAD_IMPL_VERSION = 2
+RELOAD_IMPL_VERSION = 3
 RELOAD_EXEC_ID = uuid.uuid4().hex  # new on every exec of this source
 # Open WebUI runs each function as module "function_<id>_<hex>" (older: "function_<id>").
 RELOAD_FUNCTION_ID = re.sub(r"_[0-9a-f]{32}$", "", __name__.removeprefix("function_"))
@@ -8196,7 +8211,10 @@ async def reload_publish(app: Any, active: bool, key: Optional[str] = None) -> N
     if redis is None:
         return
     try:
-        await redis.publish(reload_channel(key), JSONCodec.dumps({"active": active}))
+        await redis.publish(
+            reload_channel(key),
+            JSONCodec.dumps({"active": active, "exec_id": RELOAD_EXEC_ID}),
+        )
     except Exception as e:
         reload_log.warning("[%s] publish failed: %s", ASSET_KEY, type(e).__name__)
 
@@ -8232,9 +8250,13 @@ async def reload_ensure_listener(app: Any) -> None:
                 async for message in pubsub.listen():
                     if message.get("type") != "message":
                         continue
-                    if not JSONCodec.loads(message["data"])["active"]:
+                    payload = JSONCodec.loads(message["data"])
+                    if not payload["active"]:
                         state["active"] = False
                         state["disabled"] = True
+                        continue
+                    exec_id = payload.get("exec_id")
+                    if state.get("active") and exec_id and exec_id == state.get("exec_id"):
                         continue
                     state["disabled"] = False
                     was_active = state.get("active")
@@ -8253,9 +8275,17 @@ async def reload_ensure_listener(app: Any) -> None:
                             valves = await Functions.get_function_valves_by_id(
                                 RELOAD_FUNCTION_ID
                             )
-                            function_module.valves = function_module.Valves(
-                                **(valves or {})
-                            )
+                            try:
+                                function_module.valves = function_module.Valves(
+                                    **(valves or {})
+                                )
+                            except Exception as e:
+                                reload_log.warning(
+                                    "[%s] invalid stored valves, using defaults: %s",
+                                    ASSET_KEY,
+                                    type(e).__name__,
+                                )
+                                function_module.valves = function_module.Valves()
                     except Exception as e:
                         reload_log.warning(
                             "[%s] reload from db failed: %s",
@@ -8544,7 +8574,7 @@ def asset_register(
 # manual admin UI + API (same deletion engine as the automatic passes)
 # ============================================================================
 
-PLUGIN_VERSION = "0.12.8"
+PLUGIN_VERSION = "0.12.9"
 MAX_RUN_LOG_LINES = 4000
 MAX_RUNS_KEPT = 20
 
@@ -9581,12 +9611,26 @@ def mount_routes(app, settings: dict):
 
 def register(app: Any) -> None:
     async def init_from_db():
-        # Open WebUI sets valves only on dispatch, so a fresh load reads them itself.
-        valves = await Functions.get_function_valves_by_id(RELOAD_FUNCTION_ID)
-        v = Event.Valves(**(valves or {})).model_dump()
-        _PACE["rows_per_second"] = max(0, int(v["deletion_rows_per_second"] or 0))
-        _PACE["scan_rows_per_second"] = max(0, int(v.get("scan_rows_per_second") or 0))
-        Event.instance._init(app, v)
+        try:
+            # Open WebUI sets valves only on dispatch, so a fresh load reads them itself.
+            valves = await Functions.get_function_valves_by_id(RELOAD_FUNCTION_ID)
+            try:
+                settings = Event.Valves(**(valves or {})).model_dump()
+            except (ValidationError, TypeError, ValueError) as e:
+                log.warning("prune: invalid stored valves, using defaults: %s", e)
+                settings = Event.Valves().model_dump()
+            _PACE["rows_per_second"] = max(
+                0, int(settings["deletion_rows_per_second"] or 0)
+            )
+            _PACE["scan_rows_per_second"] = max(
+                0, int(settings.get("scan_rows_per_second") or 0)
+            )
+            Event.instance._init(app, settings)
+        except Exception as e:
+            state = reload_state(app)
+            if state.get("exec_id") == RELOAD_EXEC_ID:
+                state.pop("exec_id", None)
+            log.warning("prune: register init failed: %s", e)
 
     task = asyncio.create_task(init_from_db())
     reload_tasks.add(task)
