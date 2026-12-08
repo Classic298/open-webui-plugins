@@ -3,7 +3,7 @@ title: Prune
 author: classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298/prune-open-webui
-version: 0.12.7
+version: 0.12.8
 required_open_webui_version: 0.14.0
 description: Automatic, throttled database and storage cleanup. Configure retention via Valves (0 = disabled); pruning runs event-driven on one worker only, throttled so a live instance stays responsive.
 """
@@ -360,7 +360,7 @@ import shutil
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Callable, Generator, Set, Tuple
+from typing import Any, Callable, Generator, Set, Tuple
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 
@@ -2140,6 +2140,25 @@ class MilvusDatabaseCleaner(VectorDatabaseCleaner):
 _MILVUS_RESOURCE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,255}$")
 
 
+_MILVUS_MT_PK_SHARDS = (
+    "id < '4'",
+    "id >= '4' and id < '8'",
+    "id >= '8' and id < 'c'",
+    "id >= 'c'",
+)
+_MILVUS_MT_IN_LIMIT = 2000
+
+
+def _milvus_resource_id_expr(ids: Set[str], negate: bool = False) -> Optional[str]:
+    if not ids or len(ids) > _MILVUS_MT_IN_LIMIT:
+        return None
+    if not all(_MILVUS_RESOURCE_ID_RE.match(rid) for rid in ids):
+        return None
+    quoted = ", ".join(f"'{rid}'" for rid in ids)
+    op = "not in" if negate else "in"
+    return f"resource_id {op} [{quoted}]"
+
+
 class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
     """
     Milvus multitenancy database cleanup implementation.
@@ -2187,6 +2206,129 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
         # so protect them all when it is unknown rather than wiping every memory.
         return active_user_ids is None and collection_name.endswith("_memories")
 
+    def _ensure_loaded(self, collection: Any) -> None:
+        try:
+            state = utility.load_state(collection.name)
+            if getattr(state, "name", str(state)) == "Loaded":
+                return
+        except Exception:
+            pass
+        collection.load()
+
+    def _shared_collection_for(self, resource_id: str) -> str:
+        if resource_id.startswith("user-memory-"):
+            return f"{self.collection_prefix}_memories"
+        if resource_id.startswith("file-"):
+            return f"{self.collection_prefix}_files"
+        if resource_id.startswith("web-search-"):
+            return f"{self.collection_prefix}_web_search"
+        if len(resource_id) == 63 and all(c in "0123456789abcdef" for c in resource_id):
+            return f"{self.collection_prefix}_hash_based"
+        return f"{self.collection_prefix}_knowledge"
+
+    def _scan_collection(
+        self,
+        collection: Any,
+        output_fields: list[str],
+        batch_size: int,
+        on_rows: Callable[[list[dict]], None],
+        *,
+        filter_expr: Optional[str] = None,
+    ) -> None:
+        lock = threading.Lock()
+        delivered = False
+
+        def _deliver(rows: list[dict]) -> None:
+            nonlocal delivered
+            with lock:
+                delivered = True
+                on_rows(rows)
+
+        def _run_iter(expr: str, stop: Optional[threading.Event] = None) -> None:
+            _raise_if_cancelled()
+            if stop is not None and stop.is_set():
+                return
+            iterator = collection.query_iterator(
+                expr=expr,
+                output_fields=output_fields,
+                batch_size=batch_size,
+            )
+            try:
+                while True:
+                    _raise_if_cancelled()
+                    if stop is not None and stop.is_set():
+                        return
+                    rows = iterator.next()
+                    if not rows:
+                        break
+                    _deliver(rows)
+            finally:
+                iterator.close()
+
+        def _run_sharded() -> None:
+            stop = threading.Event()
+
+            def _shard(shard_expr: str) -> None:
+                try:
+                    _run_iter(shard_expr, stop)
+                except BaseException:
+                    stop.set()
+                    raise
+
+            with ThreadPoolExecutor(max_workers=len(_MILVUS_MT_PK_SHARDS)) as pool:
+                futures = [
+                    pool.submit(_shard, shard_expr)
+                    for shard_expr in _MILVUS_MT_PK_SHARDS
+                ]
+                for future in futures:
+                    future.result()
+
+        try:
+            if filter_expr:
+                _run_iter(filter_expr)
+            else:
+                _run_sharded()
+            return
+        except Exception as e:
+            if delivered:
+                raise
+            log.debug(
+                "Optimized Milvus scan failed in %s, falling back to single iterator: %s",
+                collection.name,
+                e,
+            )
+        _run_iter("")
+
+    def _scan_resource_ids(
+        self,
+        shared_collection_name: str,
+        exclude_ids: Optional[Set[str]] = None,
+    ) -> tuple[Any, Set[str]]:
+        collection = Collection(shared_collection_name)
+        self._ensure_loaded(collection)
+        found: Set[str] = set()
+
+        def _collect(rows: list[dict]) -> None:
+            found.update(row["resource_id"] for row in rows)
+            _prog_tick(len(rows))
+
+        not_in_expr = (
+            _milvus_resource_id_expr(exclude_ids, negate=True)
+            if exclude_ids
+            else None
+        )
+        self._scan_collection(
+            collection,
+            ["resource_id"],
+            16384,
+            _collect,
+            filter_expr=not_in_expr,
+        )
+        log.info(
+            "Scanned %d resource_ids in %s", len(found), shared_collection_name
+        )
+        return collection, found
+
     def count_orphaned_collections(
         self,
         active_file_ids: Set[str],
@@ -2204,11 +2346,17 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
             expected_resource_ids = self._build_expected_resource_ids(
                 active_file_ids, active_kb_ids, active_user_ids
             )
+            expected_by_collection: dict[str, Set[str]] = {}
+            for rid in expected_resource_ids:
+                expected_by_collection.setdefault(
+                    self._shared_collection_for(rid), set()
+                ).add(rid)
 
             count = 0
 
             # Import pymilvus utilities
             for shared_collection_name in self.shared_collections:
+                _raise_if_cancelled()
                 if self._skip_shared_collection(
                     shared_collection_name, active_user_ids
                 ):
@@ -2217,48 +2365,20 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
                     continue
 
                 try:
-                    collection = Collection(shared_collection_name)
-                    collection.load()
-
-                    # Query ALL resource_ids with pagination using query_iterator
-                    # (offset + limit must be < 16384, so iterator is the correct approach)
-                    all_resource_ids = set()
-
-                    iterator = collection.query_iterator(
-                        expr="",  # Empty expression to query all records
-                        output_fields=["resource_id"],
-                        batch_size=1000,
-                    )
-
-                    batch_count = 0
-                    while True:
-                        results = iterator.next()
-                        if not results:
-                            iterator.close()
-                            break
-
-                        # Collect resource_ids from this batch
-                        batch_resource_ids = {res["resource_id"] for res in results}
-                        all_resource_ids.update(batch_resource_ids)
-                        batch_count += 1
-
-                        if batch_count % 10 == 0:
-                            log.debug(
-                                f"Fetched {len(all_resource_ids)} resource_ids so far from {shared_collection_name} ({batch_count} batches)"
-                            )
-
-                    log.info(
-                        f"Total resource_ids in {shared_collection_name}: {len(all_resource_ids)}"
+                    _, resource_ids = self._scan_resource_ids(
+                        shared_collection_name,
+                        exclude_ids=expected_by_collection.get(
+                            shared_collection_name
+                        ),
                     )
 
                     # Count orphaned ones
-                    for resource_id in all_resource_ids:
+                    for resource_id in resource_ids:
                         if resource_id not in expected_resource_ids:
                             count += 1
                             log.debug(
                                 f"Found orphaned resource_id in {shared_collection_name}: {resource_id}"
                             )
-
                 except Exception as e:
                     log.error(
                         f"Error checking shared collection {shared_collection_name}: {e}"
@@ -2287,52 +2407,23 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
 
             # Import pymilvus utilities
             for shared_collection_name in self.shared_collections:
+                _raise_if_cancelled()
                 if not utility.has_collection(shared_collection_name):
                     continue
 
                 try:
-                    collection = Collection(shared_collection_name)
-                    collection.load()
-
-                    # Query ALL resource_ids with pagination using query_iterator
-                    # (offset + limit must be < 16384, so iterator is the correct approach)
-                    all_resource_ids = set()
-
-                    iterator = collection.query_iterator(
-                        expr="",  # Empty expression to query all records
-                        output_fields=["resource_id"],
-                        batch_size=1000,
-                    )
-
-                    batch_count = 0
-                    while True:
-                        results = iterator.next()
-                        if not results:
-                            iterator.close()
-                            break
-
-                        # Collect resource_ids from this batch
-                        batch_resource_ids = {res["resource_id"] for res in results}
-                        all_resource_ids.update(batch_resource_ids)
-                        batch_count += 1
-
-                        if batch_count % 10 == 0:
-                            log.debug(
-                                f"Fetched {len(all_resource_ids)} resource_ids so far from {shared_collection_name} ({batch_count} batches)"
-                            )
-
-                    log.info(
-                        f"Total resource_ids in {shared_collection_name}: {len(all_resource_ids)}"
+                    collection, all_resource_ids = self._scan_resource_ids(
+                        shared_collection_name
                     )
                     listed_collections.append(
                         (shared_collection_name, collection, all_resource_ids)
                     )
-
                 except Exception as e:
                     error_msg = f"Error processing shared collection {shared_collection_name}: {e}"
                     log.error(error_msg)
                     errors.append(error_msg)
 
+            _raise_if_cancelled()
             expected_resource_ids = self._build_expected_resource_ids(
                 *load_active_ids()
             )
@@ -2369,6 +2460,7 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
                                 f"Batch Milvus delete failed in {shared_collection_name}, falling back per id: {e}"
                             )
                             for rid in batch:
+                                _raise_if_cancelled()
                                 try:
                                     collection.delete(f"resource_id == '{rid}'")
                                     deleted_count += 1
@@ -2376,11 +2468,6 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
                                     error_msg = f"Failed to delete resource_id {rid} from {shared_collection_name}: {inner_e}"
                                     log.error(error_msg)
                                     errors.append(error_msg)
-
-                    # Flush after all deletions in this collection
-                    if safe_ids:
-                        collection.flush()
-                        log.debug(f"Flushed deletions for {shared_collection_name}")
 
                 except Exception as e:
                     error_msg = f"Error processing shared collection {shared_collection_name}: {e}"
@@ -2419,18 +2506,7 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
                 return False
 
             # Determine which shared collection based on naming pattern
-            if collection_name.startswith("user-memory-"):
-                mt_collection = f"{self.collection_prefix}_memories"
-            elif collection_name.startswith("file-"):
-                mt_collection = f"{self.collection_prefix}_files"
-            elif collection_name.startswith("web-search-"):
-                mt_collection = f"{self.collection_prefix}_web_search"
-            elif len(collection_name) == 63 and all(
-                c in "0123456789abcdef" for c in collection_name
-            ):
-                mt_collection = f"{self.collection_prefix}_hash_based"
-            else:
-                mt_collection = f"{self.collection_prefix}_knowledge"
+            mt_collection = self._shared_collection_for(collection_name)
 
             # Check if the shared collection exists
             if not utility.has_collection(mt_collection):
@@ -2466,27 +2542,28 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
             if not utility.has_collection(mt_collection):
                 return present
             collection = Collection(mt_collection)
-            collection.load()
-            iterator = collection.query_iterator(
-                expr="", output_fields=["id", "resource_id"], batch_size=1000
+            self._ensure_loaded(collection)
+
+            def _collect(rows: list[dict]) -> None:
+                for row in rows:
+                    rid = str(row.get("resource_id") or "")
+                    pid = row.get("id")
+                    if pid is None or not rid.startswith(prefix):
+                        continue
+                    bucket = present.get(rid[len(prefix) :])
+                    if bucket is not None:
+                        bucket.add(str(pid))
+
+            in_expr = _milvus_resource_id_expr(
+                {f"{prefix}{uid}" for uid in wanted}, negate=False
             )
-            try:
-                while True:
-                    _raise_if_cancelled()
-                    rows = iterator.next()
-                    if not rows:
-                        break
-                    for row in rows:
-                        rid = str(row.get("resource_id") or "")
-                        pid = row.get("id")
-                        if pid is None or not rid.startswith(prefix):
-                            continue
-                        uid = rid[len(prefix) :]
-                        bucket = present.get(uid)
-                        if bucket is not None:
-                            bucket.add(str(pid))
-            finally:
-                iterator.close()
+            self._scan_collection(
+                collection,
+                ["id", "resource_id"],
+                16384,
+                _collect,
+                filter_expr=in_expr,
+            )
             return present
         except PruneCancelled:
             raise
@@ -2507,26 +2584,26 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
                 _prog_tick(len(kb_set))
                 return present
             collection = Collection(mt_collection)
-            collection.load()
-            iterator = collection.query_iterator(
-                expr="", output_fields=["resource_id", "metadata"], batch_size=1000
+            self._ensure_loaded(collection)
+
+            def _collect(rows: list[dict]) -> None:
+                for row in rows:
+                    rid = str(row.get("resource_id") or "")
+                    bucket = present.get(rid)
+                    if bucket is None:
+                        continue
+                    meta = row.get("metadata")
+                    if isinstance(meta, dict) and meta.get("file_id"):
+                        bucket.add(str(meta["file_id"]))
+
+            in_expr = _milvus_resource_id_expr(kb_set, negate=False)
+            self._scan_collection(
+                collection,
+                ["resource_id", "metadata"],
+                4096,
+                _collect,
+                filter_expr=in_expr,
             )
-            try:
-                while True:
-                    _raise_if_cancelled()
-                    rows = iterator.next()
-                    if not rows:
-                        break
-                    for row in rows:
-                        rid = str(row.get("resource_id") or "")
-                        bucket = present.get(rid)
-                        if bucket is None:
-                            continue
-                        meta = row.get("metadata")
-                        if isinstance(meta, dict) and meta.get("file_id"):
-                            bucket.add(str(meta["file_id"]))
-            finally:
-                iterator.close()
             _prog_tick(len(kb_set))
             return present
         except PruneCancelled:
@@ -8475,7 +8552,7 @@ def asset_register(
 # manual admin UI + API (same deletion engine as the automatic passes)
 # ============================================================================
 
-PLUGIN_VERSION = "0.12.7"
+PLUGIN_VERSION = "0.12.8"
 MAX_RUN_LOG_LINES = 4000
 MAX_RUNS_KEPT = 20
 
