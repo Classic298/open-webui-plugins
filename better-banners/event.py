@@ -3,7 +3,7 @@ title: Better Banners
 author: Classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
-version: 1.0.5
+version: 1.0.6
 required_open_webui_version: 0.11.3
 description: Shows the banners from Open WebUI's admin Banners settings in every chat, at the top of the page or right above the message input. Users can collapse the banners into a small pill and dismiss the dismissible ones, and both choices are remembered. Banner edits reach open tabs live, in each user's language. Inspired by Broadcast Toasts by G30.
 """
@@ -445,22 +445,24 @@ html.dark #owui-better-banners{--obb-surface:color-mix(in oklab,color-mix(in okl
 .obb-dot{width:8px;height:8px;border-radius:50%;background:var(--obb-accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--obb-accent) 25%,transparent)}
 .obb-count{min-width:18px;padding:2px 6px;border-radius:999px;background:color-mix(in srgb,var(--obb-accent) 18%,transparent);font-size:.75rem;font-weight:600;font-variant-numeric:tabular-nums;text-align:center}
 .obb-pill svg{width:14px;height:14px;color:var(--obb-muted)}
-.obb-chevron{display:flex;transition:transform .32s cubic-bezier(.34,1.56,.64,1)}
+.obb-chevron{display:flex;transition:transform .2s cubic-bezier(.22,1,.36,1)}
 #owui-better-banners[data-position="top"] .obb-pill[aria-expanded="true"] .obb-chevron,#owui-better-banners[data-position="bottom"] .obb-pill[aria-expanded="false"] .obb-chevron{transform:rotate(180deg)}
 #owui-better-banners[data-position="top"] .obb-pill{top:0}
 #owui-better-banners[data-position="bottom"] .obb-pill{bottom:0}
-.obb-pill.obb-absorb{animation:obb-absorb .46s cubic-bezier(.34,1.56,.64,1)}
-.obb-pill.obb-release{animation:obb-release .3s cubic-bezier(.34,1.56,.64,1)}
-.obb-banner.obb-enter{animation:obb-in .26s cubic-bezier(.22,1,.36,1) backwards;animation-delay:var(--obb-delay,0ms)}
-.obb-pill.obb-enter{animation:obb-pop .28s cubic-bezier(.34,1.56,.64,1)}
-.obb-banner.obb-leave{animation:obb-out .16s ease-in forwards}
-.obb-collapsing{overflow:hidden;transition:height .24s cubic-bezier(.4,0,.2,1),padding .24s cubic-bezier(.4,0,.2,1),margin .24s cubic-bezier(.4,0,.2,1),border-width .24s,opacity .18s ease,transform .24s cubic-bezier(.4,0,.2,1);transition-delay:var(--obb-delay,0ms)}
-.obb-collapsed{height:0!important;padding-top:0;padding-bottom:0;border-width:0;opacity:0;transform:translateY(var(--obb-collapse-y)) scale(.88);margin-top:-6px}
+.obb-pill.obb-absorb{animation:obb-absorb .18s ease-out}
+.obb-pill.obb-release{animation:obb-release .16s ease-out}
+.obb-banner.obb-enter{animation:obb-in .22s cubic-bezier(.22,1,.36,1) backwards;animation-delay:var(--obb-delay,0ms)}
+.obb-pill.obb-enter{animation:obb-pop .24s cubic-bezier(.34,1.56,.64,1)}
+.obb-banner.obb-leave{animation:obb-out .16s ease-out forwards}
+.obb-collapsing{overflow:hidden;will-change:height,opacity,transform;transition:height .2s cubic-bezier(.22,1,.36,1),padding .2s cubic-bezier(.22,1,.36,1),margin .2s cubic-bezier(.22,1,.36,1),border-width .2s cubic-bezier(.22,1,.36,1),opacity .15s ease-out,transform .2s cubic-bezier(.22,1,.36,1);transition-delay:var(--obb-delay,0ms)}
+.obb-collapsed{height:0!important;padding-top:0;padding-bottom:0;border-width:0;opacity:0;transform:translateY(var(--obb-collapse-y)) scale(.92)}
+#owui-better-banners[data-position="top"] .obb-collapsed{margin-top:-6px}
+#owui-better-banners[data-position="bottom"] .obb-collapsed{margin-bottom:-6px}
 @keyframes obb-in{from{opacity:0;transform:translateY(var(--obb-enter-y)) scale(.94)}to{opacity:1;transform:none}}
 @keyframes obb-out{to{opacity:0;transform:scale(.92)}}
 @keyframes obb-pop{from{opacity:0;transform:scale(.8)}to{opacity:1;transform:none}}
-@keyframes obb-absorb{0%{transform:scale(1)}30%{transform:scale(1.16)}60%{transform:scale(.94)}100%{transform:scale(1)}}
-@keyframes obb-release{0%{transform:scale(1)}35%{transform:scale(.9)}100%{transform:scale(1)}}
+@keyframes obb-absorb{0%{transform:scale(1)}40%{transform:scale(.95)}75%{transform:scale(1.03)}100%{transform:scale(1)}}
+@keyframes obb-release{0%{transform:scale(1)}40%{transform:scale(.94)}100%{transform:scale(1)}}
 @media (prefers-reduced-motion:reduce){.obb-banner.obb-enter,.obb-pill.obb-enter,.obb-banner.obb-leave,.obb-pill.obb-absorb,.obb-pill.obb-release{animation-duration:.01ms;animation-delay:0s}.obb-collapsing,.obb-chevron{transition-duration:.01ms;transition-delay:0s}}
 """
 
@@ -477,9 +479,9 @@ LOADER_SCRIPT = r"""
   var DISMISSED_KEY = 'dismissedBannerIds';
   var FRAME = '42["' + CFG.event + '"';
   var SYNC_SPREAD_MS = 2000;
-  var COLLAPSE_MS = 240;
+  var COLLAPSE_MS = 200;
   var LEAVE_MS = 200;
-  var STAGGER_MS = 45;
+  var STAGGER_MS = 25;
   var LEVEL_ORDER = ['success', 'info', 'warning', 'error'];
   var ICONS = {
     info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/>',
@@ -593,6 +595,34 @@ LOADER_SCRIPT = r"""
   var HTML_TAGS = /^(A|ABBR|B|BLOCKQUOTE|BR|CODE|DEL|DETAILS|DIV|EM|H[1-6]|HR|I|IMG|LI|MARK|OL|P|PRE|S|SMALL|SPAN|STRONG|SUB|SUMMARY|SUP|TABLE|TBODY|TD|TH|THEAD|TR|U|UL)$/;
   var HTML_DROPPED = /^(SCRIPT|STYLE|IFRAME|OBJECT|EMBED|TEMPLATE|NOSCRIPT|SVG|MATH|FORM|INPUT|BUTTON|TEXTAREA|SELECT|LINK|META|BASE)$/;
 
+  function isSafeImageUrl(url) {
+    if (!url || /[\x00-\x1f\\]/.test(url)) return false;
+    var trimmed = url.trim();
+    if (/^(https?:\/\/|\/(?!\/))/i.test(trimmed)) return true;
+    if (/^data:image\/(png|jpe?g|gif|webp|avif);base64,[a-z0-9+/=\s]+$/i.test(trimmed)) return true;
+    var svg = /^data:image\/svg\+xml(?:;charset=[^;,]+)?(;base64)?,([\s\S]+)$/i.exec(trimmed);
+    if (!svg) return false;
+    try {
+      var decoded = svg[1] ? atob(svg[2].replace(/\s+/g, '')) : decodeURIComponent(svg[2]);
+      return !/<script\b|<foreignobject\b|javascript:|\bon[a-z]+\s*=/i.test(decoded);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function isSafeStyle(style) {
+    if (!style || /expression|javascript:|vbscript:|@import/i.test(style)) return false;
+    var safe = true;
+    var stripped = style.replace(
+      /url\s*\(\s*(?:'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|([^)\s'"]+))\s*\)/gi,
+      function (_, single, doubleQuoted, bare) {
+        if (!isSafeImageUrl(single || doubleQuoted || bare || '')) safe = false;
+        return '';
+      }
+    );
+    return safe && !/url\s*\(/i.test(stripped);
+  }
+
   // Same idea as Open WebUI's DOMPurify pass: keep formatting and inline styles, drop anything that can run or load code.
   function appendSafeHtml(target, source) {
     Array.prototype.forEach.call(source.childNodes, function (node) {
@@ -607,7 +637,7 @@ LOADER_SCRIPT = r"""
       }
       var clean = document.createElement(node.tagName.toLowerCase());
       var style = node.getAttribute('style');
-      if (style && !/url\s*\(|expression|javascript:/i.test(style)) clean.setAttribute('style', style);
+      if (style && isSafeStyle(style)) clean.setAttribute('style', style);
       ['title', 'class', 'colspan', 'rowspan', 'alt', 'width', 'height'].forEach(function (name) {
         if (node.hasAttribute(name)) clean.setAttribute(name, node.getAttribute(name));
       });
@@ -621,7 +651,7 @@ LOADER_SCRIPT = r"""
       }
       if (node.tagName === 'IMG') {
         var src = node.getAttribute('src') || '';
-        if (!/^https?:\/\//i.test(src)) return;
+        if (!isSafeImageUrl(src)) return;
         clean.src = src;
       }
       appendSafeHtml(clean, node);
@@ -750,9 +780,10 @@ LOADER_SCRIPT = r"""
     });
   }
 
-  function staggerFromPill(elements) {
+  function staggerFromPill(elements, reverse) {
     elements.forEach(function (element, index) {
       var distance = CFG.position === 'top' ? index : elements.length - 1 - index;
+      if (reverse) distance = elements.length - 1 - distance;
       element.style.setProperty('--obb-delay', distance * STAGGER_MS + 'ms');
     });
   }
@@ -774,8 +805,9 @@ LOADER_SCRIPT = r"""
     writeJson(COLLAPSED_KEY, map);
     lastRenderKey = renderKey(visible, true);
     updatePill(pill, visible, true);
+    replayAnimation(pill, 'obb-absorb');
     var elements = root.querySelectorAll('.obb-banner');
-    staggerFromPill(elements);
+    staggerFromPill(elements, true);
     // Keep the target height of an expand still running, so reversing it again opens fully.
     var heights = Array.prototype.map.call(elements, function (element) {
       return element.style.height || element.offsetHeight + 'px';
@@ -789,8 +821,7 @@ LOADER_SCRIPT = r"""
     elements.forEach(function (element) { element.classList.add('obb-collapsed'); });
     collapseTimer = setTimeout(function () {
       elements.forEach(function (element) { element.remove(); });
-      replayAnimation(pill, 'obb-absorb');
-    }, COLLAPSE_MS + (elements.length - 1) * STAGGER_MS);
+    }, COLLAPSE_MS + Math.max(0, elements.length - 1) * STAGGER_MS);
   }
 
   function expandAll() {
@@ -814,7 +845,7 @@ LOADER_SCRIPT = r"""
       });
       void root.offsetHeight;
     }
-    staggerFromPill(elements);
+    staggerFromPill(elements, false);
     elements.forEach(function (element) {
       element.classList.add('obb-collapsing');
       element.classList.remove('obb-collapsed');
@@ -824,7 +855,7 @@ LOADER_SCRIPT = r"""
         element.classList.remove('obb-collapsing');
         element.style.height = '';
       });
-    }, COLLAPSE_MS + (elements.length - 1) * STAGGER_MS);
+    }, COLLAPSE_MS + Math.max(0, elements.length - 1) * STAGGER_MS);
   }
 
   function dismiss(banner, element) {
