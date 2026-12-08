@@ -2244,14 +2244,18 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
                 delivered = True
                 on_rows(rows)
 
-        def _run_iter(expr: str, stop: Optional[threading.Event] = None) -> None:
+        def _run_iter(
+            expr: str,
+            step_batch_size: int = batch_size,
+            stop: Optional[threading.Event] = None,
+        ) -> None:
             _raise_if_cancelled()
             if stop is not None and stop.is_set():
                 return
             iterator = collection.query_iterator(
                 expr=expr,
                 output_fields=output_fields,
-                batch_size=batch_size,
+                batch_size=step_batch_size,
             )
             try:
                 while True:
@@ -2270,7 +2274,7 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
 
             def _shard(shard_expr: str) -> None:
                 try:
-                    _run_iter(shard_expr, stop)
+                    _run_iter(shard_expr, batch_size, stop)
                 except BaseException:
                     stop.set()
                     raise
@@ -2290,14 +2294,31 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
                 _run_sharded()
             return
         except Exception as e:
-            if delivered:
+            if delivered and "exceed the limit size" not in str(e).lower():
                 raise
+            fallback_batch = min(batch_size, 1000)
             log.debug(
-                "Optimized Milvus scan failed in %s, falling back to single iterator: %s",
+                "Optimized Milvus scan failed in %s, falling back to single iterator (batch_size=%d): %s",
                 collection.name,
+                fallback_batch,
                 e,
             )
-        _run_iter("")
+        while True:
+            try:
+                _run_iter("", fallback_batch)
+                return
+            except Exception as e:
+                if (
+                    "exceed the limit size" not in str(e).lower()
+                    or fallback_batch <= 64
+                ):
+                    raise
+                fallback_batch = max(64, fallback_batch // 4)
+                log.debug(
+                    "Milvus scan hit result size limit in %s, retrying with batch_size=%d",
+                    collection.name,
+                    fallback_batch,
+                )
 
     def _scan_resource_ids(
         self,
@@ -2318,7 +2339,7 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
         self._scan_collection(
             collection,
             ["resource_id"],
-            16384,
+            4096,
             _collect,
             filter_expr=not_in_expr,
         )
@@ -2554,7 +2575,7 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
             self._scan_collection(
                 collection,
                 ["id", "resource_id"],
-                16384,
+                4096,
                 _collect,
                 filter_expr=in_expr,
             )
@@ -2594,7 +2615,7 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
             self._scan_collection(
                 collection,
                 ["resource_id", "metadata"],
-                4096,
+                2048,
                 _collect,
                 filter_expr=in_expr,
             )
