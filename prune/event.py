@@ -2313,9 +2313,7 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
             _prog_tick(len(rows))
 
         not_in_expr = (
-            _milvus_resource_id_expr(exclude_ids, negate=True)
-            if exclude_ids
-            else None
+            _milvus_resource_id_expr(exclude_ids, negate=True) if exclude_ids else None
         )
         self._scan_collection(
             collection,
@@ -2324,9 +2322,7 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
             _collect,
             filter_expr=not_in_expr,
         )
-        log.info(
-            "Scanned %d resource_ids in %s", len(found), shared_collection_name
-        )
+        log.info("Scanned %d resource_ids in %s", len(found), shared_collection_name)
         return collection, found
 
     def count_orphaned_collections(
@@ -2367,9 +2363,7 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
                 try:
                     _, resource_ids = self._scan_resource_ids(
                         shared_collection_name,
-                        exclude_ids=expected_by_collection.get(
-                            shared_collection_name
-                        ),
+                        exclude_ids=expected_by_collection.get(shared_collection_name),
                     )
 
                     # Count orphaned ones
@@ -3719,9 +3713,9 @@ async def _load_active_user_ids(form_data: PruneDataForm) -> Set[str]:
     )
 
 
-async def get_user_activity_rows() -> Tuple[
-    list[tuple[str, Optional[str], Optional[int]]], Optional[str]
-]:
+async def get_user_activity_rows() -> (
+    Tuple[list[tuple[str, Optional[str], Optional[int]]], Optional[str]]
+):
     """Return ([(id, role, last_active_at)], primary_admin_id) in one unordered sequential scan."""
 
     async def _scan():
@@ -6615,9 +6609,7 @@ async def get_active_file_ids(
                                         {"prev_hi": prev_hi},
                                     )
                                 else:
-                                    await _run_pg_window(
-                                        "created_at IS NOT NULL", {}
-                                    )
+                                    await _run_pg_window("created_at IS NOT NULL", {})
                                 _prog_tick(window_size)
                                 await _scan_pace(window_size)
                                 if hi is None:
