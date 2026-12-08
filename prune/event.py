@@ -3,7 +3,7 @@ title: Prune
 author: classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298/prune-open-webui
-version: 0.12.4
+version: 0.12.5
 required_open_webui_version: 0.14.0
 description: Automatic, throttled database and storage cleanup. Configure retention via Valves (0 = disabled); pruning runs event-driven on one worker only, slowly, so a live instance stays responsive.
 """
@@ -6410,22 +6410,146 @@ async def get_active_file_ids(
             if column is not None
         ]
         if chat_message_cols:
-            cm_filter = None
+            pg_scanned = False
             if not odd_file_ids:
-                like_clauses = []
-                for col in chat_message_cols:
-                    text_col = cast(col, Text)
-                    like_clauses.append(text_col.like("%-%-%-%-%"))
-                    like_clauses.append(text_col.like("%collection_name%"))
-                cm_filter = or_(*like_clauses)
-            await scan_text_refs(
-                "Scanning chat messages",
-                ChatMessage,
-                ChatMessage.id,
-                chat_message_cols,
-                batch_size=500,
-                extra_filter=cm_filter,
-            )
+                try:
+                    async with get_async_db() as db:
+                        is_pg = db.bind is not None and "postgresql" in str(db.bind.url)
+                        if is_pg:
+                            total = await _count_rows(db, ChatMessage)
+                            _prog_stage("Scanning chat messages", total)
+                            col_casts = ", ".join(
+                                f"{col.name}::text" for col in chat_message_cols
+                            )
+                            non_null_sql = " OR ".join(
+                                f"{col.name} IS NOT NULL" for col in chat_message_cols
+                            )
+                            window_size = 10000
+
+                            async def _run_pg_window(where_sql: str, params: dict) -> None:
+                                params = {
+                                    **params,
+                                    "uuid_re": UUID_ANYWHERE_PATTERN.pattern,
+                                    "hash_re": HASH_BASED_COLLECTION_REF_PATTERN.pattern,
+                                }
+                                if remaining_ids:
+                                    sql = (
+                                        f"WITH combined AS MATERIALIZED ("
+                                        f"  SELECT concat_ws(' ', {col_casts}) AS blob "
+                                        f"  FROM chat_message "
+                                        f"  WHERE {where_sql} AND ({non_null_sql})"
+                                        f"), "
+                                        f"uuids AS ("
+                                        f"  SELECT DISTINCT (regexp_matches(blob, :uuid_re, 'g'))[1] AS val "
+                                        f"  FROM combined WHERE blob LIKE '%-%-%-%-%'"
+                                        f"), "
+                                        f"hashes AS ("
+                                        f"  SELECT DISTINCT (regexp_matches(blob, :hash_re, 'g'))[1] AS val "
+                                        f"  FROM combined WHERE blob LIKE '%\"collection_name\"%'"
+                                        f") "
+                                        f"SELECT 'file' AS kind, val FROM uuids "
+                                        f"UNION ALL "
+                                        f"SELECT 'hash' AS kind, val FROM hashes"
+                                    )
+                                else:
+                                    sql = (
+                                        f"WITH combined AS MATERIALIZED ("
+                                        f"  SELECT concat_ws(' ', {col_casts}) AS blob "
+                                        f"  FROM chat_message "
+                                        f"  WHERE {where_sql} AND ({non_null_sql})"
+                                        f") "
+                                        f"SELECT DISTINCT 'hash' AS kind, "
+                                        f"  (regexp_matches(blob, :hash_re, 'g'))[1] AS val "
+                                        f"FROM combined WHERE blob LIKE '%\"collection_name\"%'"
+                                    )
+                                rows = (await db.execute(text(sql), params)).fetchall()
+                                for kind, val in rows:
+                                    if not val:
+                                        continue
+                                    val_str = str(val)
+                                    if kind == "file":
+                                        if val_str in remaining_ids:
+                                            active_file_ids.add(val_str)
+                                            remaining_ids.discard(val_str)
+                                    else:
+                                        hash_based_collections.add(val_str)
+
+                            prev_hi = None
+                            while True:
+                                if prev_hi is None:
+                                    hi_row = (
+                                        await db.execute(
+                                            text(
+                                                "SELECT created_at FROM chat_message "
+                                                "WHERE created_at IS NOT NULL "
+                                                "ORDER BY created_at LIMIT 1 OFFSET :off"
+                                            ),
+                                            {"off": window_size},
+                                        )
+                                    ).first()
+                                else:
+                                    hi_row = (
+                                        await db.execute(
+                                            text(
+                                                "SELECT created_at FROM chat_message "
+                                                "WHERE created_at > :prev_hi "
+                                                "ORDER BY created_at LIMIT 1 OFFSET :off"
+                                            ),
+                                            {"prev_hi": prev_hi, "off": window_size},
+                                        )
+                                    ).first()
+                                hi = hi_row[0] if hi_row else None
+                                if prev_hi is None and hi is not None:
+                                    await _run_pg_window(
+                                        "created_at IS NOT NULL AND created_at <= :hi",
+                                        {"hi": hi},
+                                    )
+                                elif prev_hi is not None and hi is not None:
+                                    await _run_pg_window(
+                                        "created_at > :prev_hi AND created_at <= :hi",
+                                        {"prev_hi": prev_hi, "hi": hi},
+                                    )
+                                elif prev_hi is not None:
+                                    await _run_pg_window(
+                                        "created_at > :prev_hi",
+                                        {"prev_hi": prev_hi},
+                                    )
+                                else:
+                                    await _run_pg_window(
+                                        "created_at IS NOT NULL", {}
+                                    )
+                                _prog_tick(window_size)
+                                await _scan_pace(window_size)
+                                if hi is None:
+                                    break
+                                prev_hi = hi
+
+                            await _run_pg_window("created_at IS NULL", {})
+                            pg_scanned = True
+                except PruneCancelled:
+                    raise
+                except Exception as e:
+                    log.warning(
+                        f"Postgres chat_message SQL scan failed, falling back to text scan: {e}"
+                    )
+
+            if not pg_scanned:
+                cm_filter = None
+                if not odd_file_ids:
+                    like_clauses = []
+                    for col in chat_message_cols:
+                        text_col = cast(col, Text)
+                        like_clauses.append(text_col.like("%-%-%-%-%"))
+                        like_clauses.append(text_col.like("%collection_name%"))
+                    cm_filter = or_(*like_clauses)
+                await scan_text_refs(
+                    "Scanning chat messages",
+                    ChatMessage,
+                    ChatMessage.id,
+                    chat_message_cols,
+                    batch_size=500,
+                    extra_filter=cm_filter,
+                )
 
     except Exception:
         # Do NOT return an empty set — callers use this for deletion decisions.
@@ -8322,7 +8446,7 @@ def asset_register(
 # manual admin UI + API (same deletion engine as the automatic passes)
 # ============================================================================
 
-PLUGIN_VERSION = "0.12.4"
+PLUGIN_VERSION = "0.12.5"
 MAX_RUN_LOG_LINES = 4000
 MAX_RUNS_KEPT = 20
 
