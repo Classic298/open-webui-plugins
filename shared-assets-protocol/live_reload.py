@@ -20,7 +20,7 @@ from open_webui.utils.json_codec import JSONCodec
 # ===========================================================================
 RELOAD_STATE_ATTR = "_owui_live_reload"  # {key: {active, exec_id, listener, impl}}
 # Bump when the listener changes: a newer copy replaces a running listener.
-RELOAD_IMPL_VERSION = 2
+RELOAD_IMPL_VERSION = 3
 RELOAD_EXEC_ID = uuid.uuid4().hex  # new on every exec of this source
 # Open WebUI runs each function as module "function_<id>_<hex>" (older: "function_<id>").
 RELOAD_FUNCTION_ID = re.sub(r"_[0-9a-f]{32}$", "", __name__.removeprefix("function_"))
@@ -60,7 +60,10 @@ async def reload_publish(app: Any, active: bool, key: Optional[str] = None) -> N
     if redis is None:
         return
     try:
-        await redis.publish(reload_channel(key), JSONCodec.dumps({"active": active}))
+        await redis.publish(
+            reload_channel(key),
+            JSONCodec.dumps({"active": active, "exec_id": RELOAD_EXEC_ID}),
+        )
     except Exception as e:
         reload_log.warning("[%s] publish failed: %s", ASSET_KEY, type(e).__name__)
 
@@ -96,9 +99,13 @@ async def reload_ensure_listener(app: Any) -> None:
                 async for message in pubsub.listen():
                     if message.get("type") != "message":
                         continue
-                    if not JSONCodec.loads(message["data"])["active"]:
+                    payload = JSONCodec.loads(message["data"])
+                    if not payload["active"]:
                         state["active"] = False
                         state["disabled"] = True
+                        continue
+                    exec_id = payload.get("exec_id")
+                    if state.get("active") and exec_id and exec_id == state.get("exec_id"):
                         continue
                     state["disabled"] = False
                     was_active = state.get("active")
@@ -117,9 +124,17 @@ async def reload_ensure_listener(app: Any) -> None:
                             valves = await Functions.get_function_valves_by_id(
                                 RELOAD_FUNCTION_ID
                             )
-                            function_module.valves = function_module.Valves(
-                                **(valves or {})
-                            )
+                            try:
+                                function_module.valves = function_module.Valves(
+                                    **(valves or {})
+                                )
+                            except Exception as e:
+                                reload_log.warning(
+                                    "[%s] invalid stored valves, using defaults: %s",
+                                    ASSET_KEY,
+                                    type(e).__name__,
+                                )
+                                function_module.valves = function_module.Valves()
                     except Exception as e:
                         reload_log.warning(
                             "[%s] reload from db failed: %s",
