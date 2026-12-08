@@ -3,7 +3,7 @@ title: Prune
 author: classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298/prune-open-webui
-version: 0.12.11
+version: 0.12.12
 required_open_webui_version: 0.14.0
 description: Automatic, throttled database and storage cleanup. Configure retention via Valves (0 = disabled); pruning runs event-driven on one worker only, throttled so a live instance stays responsive.
 """
@@ -2626,6 +2626,104 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
         except Exception as e:
             log.debug(f"Milvus MT bulk KB scan failed, falling back: {e}")
             return super().present_kb_file_ids(kb_set)
+
+    def delete_kb_file_chunks(self, kb_file_ids: dict) -> int:
+        """Batch stale-file chunk deletes in the shared knowledge collection."""
+        if not kb_file_ids:
+            return 0
+        mt_collection = f"{self.collection_prefix}_knowledge"
+        try:
+            _ensure_milvus_default_connection()
+            if not utility.has_collection(mt_collection):
+                _prog_tick(sum(len(fids) for fids in kb_file_ids.values()))
+                return 0
+            collection = Collection(mt_collection)
+            self._ensure_loaded(collection)
+        except PruneCancelled:
+            raise
+        except Exception as e:
+            log.debug(
+                f"Milvus MT batched stale chunk delete setup failed, falling back: {e}"
+            )
+            return super().delete_kb_file_chunks(kb_file_ids)
+
+        batches: list[tuple[str, int, dict]] = []
+        clauses: list[str] = []
+        batch_map: dict[str, list[str]] = {}
+        batch_count = 0
+        unsafe: dict[str, list[str]] = {}
+
+        def _flush_batch() -> None:
+            nonlocal clauses, batch_map, batch_count
+            if clauses:
+                batches.append((" or ".join(clauses), batch_count, batch_map))
+                clauses = []
+                batch_map = {}
+                batch_count = 0
+
+        for kb_id, file_ids in kb_file_ids.items():
+            kb = str(kb_id)
+            fids = [str(f) for f in file_ids]
+            if not fids:
+                continue
+            if not _MILVUS_RESOURCE_ID_RE.match(kb):
+                unsafe.setdefault(kb, []).extend(fids)
+                continue
+            safe_fids = []
+            for fid in fids:
+                if _MILVUS_RESOURCE_ID_RE.match(fid):
+                    safe_fids.append(fid)
+                else:
+                    unsafe.setdefault(kb, []).append(fid)
+            for i in range(0, len(safe_fids), 200):
+                chunk = safe_fids[i : i + 200]
+                if clauses and (len(clauses) >= 25 or batch_count + len(chunk) > 200):
+                    _flush_batch()
+                quoted = ", ".join(f"'{fid}'" for fid in chunk)
+                clauses.append(
+                    f"(resource_id == '{kb}' and metadata[\"file_id\"] in [{quoted}])"
+                )
+                batch_map.setdefault(kb, []).extend(chunk)
+                batch_count += len(chunk)
+        _flush_batch()
+
+        deleted = 0
+        for expr, count, bmap in batches:
+            _raise_if_cancelled()
+            try:
+                collection.delete(expr)
+                deleted += count
+                _prog_tick(count)
+            except PruneCancelled:
+                raise
+            except Exception as e:
+                if "left side of 'in'" in str(e).lower():
+                    # Milvus Lite rejects `in` on JSON paths; batch with `or`ed equality instead.
+                    or_expr = " or ".join(
+                        f"(resource_id == '{kb}' and ("
+                        + " or ".join(
+                            f"metadata[\"file_id\"] == '{fid}'" for fid in fids
+                        )
+                        + "))"
+                        for kb, fids in bmap.items()
+                    )
+                    try:
+                        collection.delete(or_expr)
+                        deleted += count
+                        _prog_tick(count)
+                        continue
+                    except PruneCancelled:
+                        raise
+                    except Exception as inner_e:
+                        e = inner_e
+                log.debug(
+                    f"Milvus MT batched stale chunk delete failed, falling back: {e}"
+                )
+                deleted += super().delete_kb_file_chunks(bmap)
+
+        if unsafe:
+            deleted += super().delete_kb_file_chunks(unsafe)
+        return deleted
 
     def _build_expected_resource_ids(
         self,
@@ -8595,7 +8693,7 @@ def asset_register(
 # manual admin UI + API (same deletion engine as the automatic passes)
 # ============================================================================
 
-PLUGIN_VERSION = "0.12.11"
+PLUGIN_VERSION = "0.12.12"
 MAX_RUN_LOG_LINES = 4000
 MAX_RUNS_KEPT = 20
 
@@ -10079,7 +10177,7 @@ box-shadow:var(--shadow);padding:10px 12px}
 #status{font-size:12px;color:var(--muted)}
 .danger-summary{display:none;align-items:center;gap:6px;font-size:12px;font-weight:600;color:var(--danger);
 background:none;border:0;padding:0;border-radius:6px;text-align:left;cursor:pointer}
-.danger-summary.on{display:inline-flex;flex:1 1 0;min-width:0;overflow:hidden}
+.danger-summary.on{display:inline-flex;flex:1 1 220px;min-width:200px;max-width:100%;overflow:hidden}
 #dangerCount{white-space:nowrap}
 .danger-summary .names{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;font-weight:400;color:var(--text-2)}
 .danger-summary:hover:not(:disabled){background:none;text-decoration:underline}
