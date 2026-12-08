@@ -3,8 +3,8 @@ title: Prune
 author: classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298/prune-open-webui
-version: 0.12.2
-required_open_webui_version: 0.11.3
+version: 0.12.3
+required_open_webui_version: 0.14.0
 description: Automatic, throttled database and storage cleanup. Configure retention via Valves (0 = disabled); pruning runs event-driven on one worker only, slowly, so a live instance stays responsive.
 """
 # Single-file Event function port of https://github.com/Classic298/prune-open-webui.
@@ -15,7 +15,8 @@ description: Automatic, throttled database and storage cleanup. Configure retent
 # entirely via Valves; the UI (route_prefix, default /prune) is for manual runs.
 
 import asyncio
-from pydantic import BaseModel, Field
+import threading
+from pydantic import BaseModel, Field, ValidationError
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 from fastapi import HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -36,7 +37,7 @@ _PACE = {
 # a batch boundary, never mid-transaction. BaseException (like asyncio's own
 # CancelledError) so the engine's broad `except Exception` guards cannot swallow
 # it. run_prune clears it at the start of every pass, so it never leaks forward.
-_CANCEL = {"active": False}
+_CANCEL = {"active": False, "last_redis_check": 0.0}
 
 
 class PruneCancelled(BaseException):
@@ -46,10 +47,30 @@ class PruneCancelled(BaseException):
 def _raise_if_cancelled():
     if _CANCEL["active"]:
         raise PruneCancelled()
+    # Inside worker threads (vector/storage stages), poll Redis cancel at most once/sec
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        now = time.monotonic()
+        if now - _CANCEL["last_redis_check"] >= 1.0:
+            _CANCEL["last_redis_check"] = now
+            if _redis_cancel_active():
+                _CANCEL["active"] = True
+                raise PruneCancelled()
+
+
+async def _check_remote_cancel() -> None:
+    now = time.monotonic()
+    if now - _CANCEL["last_redis_check"] >= 1.0:
+        _CANCEL["last_redis_check"] = now
+        if await asyncio.to_thread(_redis_cancel_active):
+            _CANCEL["active"] = True
+            raise PruneCancelled()
 
 
 async def _pace(rows: int = 1):
     _raise_if_cancelled()
+    await _check_remote_cancel()
     rate = _PACE["run_rows_per_second"]
     if rate is None:
         rate = _PACE["rows_per_second"]
@@ -60,6 +81,7 @@ async def _pace(rows: int = 1):
 async def _scan_pace(rows: int = 1):
     # Read-side throttle; at minimum yields the loop so other requests run
     _raise_if_cancelled()
+    await _check_remote_cancel()
     rate = _PACE["run_scan_rows_per_second"]
     if rate is None:
         rate = _PACE["scan_rows_per_second"]
@@ -72,6 +94,29 @@ async def _scan_pace(rows: int = 1):
 # Live progress of the current pass, read by the manual UI. Plain dict writes
 # only, so vector/storage worker threads can update it too.
 _PROGRESS = {"active": False}
+_PROGRESS_SYNC = {
+    "last_write": 0.0,
+    "lock": threading.Lock(),
+    "io_lock": threading.Lock(),
+}
+
+
+def _schedule_progress_sync(force: bool = False) -> None:
+    with _PROGRESS_SYNC["lock"]:
+        now = time.monotonic()
+        if not force and now - _PROGRESS_SYNC["last_write"] < 1.0:
+            return
+        _PROGRESS_SYNC["last_write"] = now
+    if _STATE.get("redis") is None and _STATE.get("redis_tried"):
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        _redis_sync_progress()
+        return
+    task = loop.create_task(asyncio.to_thread(_redis_sync_progress))
+    _STATE["tasks"].add(task)
+    task.add_done_callback(_STATE["tasks"].discard)
 
 
 def _prog_begin(mode):
@@ -84,6 +129,7 @@ def _prog_begin(mode):
         total=None,
         started_at=int(time.time()),
     )
+    _schedule_progress_sync(force=True)
 
 
 def _prog_stage(stage, total=None):
@@ -96,6 +142,7 @@ def _prog_stage(stage, total=None):
         done=0,
         total=total,
     )
+    _schedule_progress_sync(force=True)
 
 
 def _prog_tick(n=1, total=None):
@@ -104,10 +151,12 @@ def _prog_tick(n=1, total=None):
     _PROGRESS["done"] = _PROGRESS.get("done", 0) + n
     if total is not None:
         _PROGRESS["total"] = total
+    _schedule_progress_sync(force=False)
 
 
 def _prog_end():
     _PROGRESS["active"] = False
+    _schedule_progress_sync(force=True)
 
 
 
@@ -345,6 +394,8 @@ class PruneLock:
 
     LOCK_FILE = None  # Will be set by init
     LOCK_TIMEOUT = timedelta(hours=2)  # Safety timeout
+    _OWNED_OPERATION_ID: Optional[str] = None
+    _FILE_IO_LOCK = threading.Lock()
 
     @classmethod
     def init(cls, cache_dir: Path):
@@ -364,66 +415,90 @@ class PruneLock:
                 "PruneLock not initialized. Call PruneLock.init() first."
             )
 
-        try:
-            # Check if lock file exists
-            if cls.LOCK_FILE.exists():
-                # Read lock file to check if it's stale
-                try:
-                    with open(cls.LOCK_FILE, "r") as f:
-                        lock_data = json.load(f)
-                        lock_time = datetime.fromisoformat(lock_data["timestamp"])
-                        operation_id = lock_data.get("operation_id", "unknown")
+        with cls._FILE_IO_LOCK:
+            try:
+                cls.LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+                operation_id = str(uuid.uuid4())[:8]
+                lock_data = {
+                    "timestamp": datetime.utcnow().isoformat(),
+                    "operation_id": operation_id,
+                    "pid": os.getpid(),
+                }
+                payload = json.dumps(lock_data).encode("utf-8")
 
-                        # Check if lock is stale
-                        if datetime.utcnow() - lock_time > cls.LOCK_TIMEOUT:
+                for _ in range(2):
+                    try:
+                        fd = os.open(
+                            str(cls.LOCK_FILE),
+                            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+                            0o600,
+                        )
+                        try:
+                            os.write(fd, payload)
+                        finally:
+                            os.close(fd)
+                        cls._OWNED_OPERATION_ID = operation_id
+                        log.info(f"Acquired prune lock (operation {operation_id})")
+                        return True
+                    except FileExistsError:
+                        try:
+                            with open(cls.LOCK_FILE, "r") as f:
+                                existing = json.load(f)
+                            lock_time = datetime.fromisoformat(existing["timestamp"])
+                            existing_op = existing.get("operation_id", "unknown")
+                            if datetime.utcnow() - lock_time > cls.LOCK_TIMEOUT:
+                                log.warning(
+                                    f"Found stale lock from {lock_time} (operation {existing_op}), removing"
+                                )
+                                cls.LOCK_FILE.unlink(missing_ok=True)
+                                continue
                             log.warning(
-                                f"Found stale lock from {lock_time} (operation {operation_id}), removing"
-                            )
-                            cls.LOCK_FILE.unlink()
-                        else:
-                            # Lock is still valid
-                            log.warning(
-                                f"Prune operation already in progress (started {lock_time}, operation {operation_id})"
+                                f"Prune operation already in progress (started {lock_time}, operation {existing_op})"
                             )
                             return False
-                except (json.JSONDecodeError, KeyError, ValueError) as e:
-                    # Corrupt lock file, remove it
-                    log.warning(f"Found corrupt lock file, removing: {e}")
-                    cls.LOCK_FILE.unlink()
+                        except FileNotFoundError:
+                            continue
+                        except (json.JSONDecodeError, KeyError, ValueError) as e:
+                            # A brand-new lock file mid-write may momentarily read empty
+                            try:
+                                if time.time() - cls.LOCK_FILE.stat().st_mtime < 1.0:
+                                    return False
+                            except OSError:
+                                continue
+                            log.warning(f"Found corrupt lock file, removing: {e}")
+                            cls.LOCK_FILE.unlink(missing_ok=True)
+                            continue
+                return False
 
-            # Create lock file
-            operation_id = str(uuid.uuid4())[:8]
-            lock_data = {
-                "timestamp": datetime.utcnow().isoformat(),
-                "operation_id": operation_id,
-                "pid": os.getpid(),
-            }
-
-            # Ensure parent directory exists
-            cls.LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-
-            with open(cls.LOCK_FILE, "w") as f:
-                json.dump(lock_data, f)
-
-            log.info(f"Acquired prune lock (operation {operation_id})")
-            return True
-
-        except Exception as e:
-            log.error(f"Error acquiring prune lock: {e}")
-            return False
+            except Exception as e:
+                log.error(f"Error acquiring prune lock: {e}")
+                return False
 
     @classmethod
     def release(cls) -> None:
-        """Release the lock by removing the lock file."""
+        """Release the lock by removing the lock file if still owned by this holder."""
         if cls.LOCK_FILE is None:
             return
 
-        try:
-            if cls.LOCK_FILE.exists():
-                cls.LOCK_FILE.unlink()
+        with cls._FILE_IO_LOCK:
+            owned_id = cls._OWNED_OPERATION_ID
+            cls._OWNED_OPERATION_ID = None
+            if owned_id is None:
+                return
+            try:
+                if not cls.LOCK_FILE.exists():
+                    return
+                try:
+                    with open(cls.LOCK_FILE, "r") as f:
+                        existing = json.load(f)
+                    if existing.get("operation_id") != owned_id:
+                        return
+                except (FileNotFoundError, json.JSONDecodeError, KeyError, ValueError):
+                    return
+                cls.LOCK_FILE.unlink(missing_ok=True)
                 log.info("Released prune lock")
-        except Exception as e:
-            log.error(f"Error releasing prune lock: {e}")
+            except Exception as e:
+                log.error(f"Error releasing prune lock: {e}")
 
 
 UUID_PATTERN = re.compile(
@@ -453,6 +528,7 @@ def collect_file_ids_from_text(
     odd_ids=(),
     *,
     hash_based_collections: Set[str],
+    odd_id_pairs: Optional[tuple] = None,
 ):
     """Collect referenced file ids from a JSON column's raw text."""
     if not text_val:
@@ -461,13 +537,19 @@ def collect_file_ids_from_text(
         text_val = text_val.decode("utf-8", "ignore")  # some drivers CAST json to bytes
     elif not isinstance(text_val, str):
         text_val = str(text_val)
-    hash_based_collections.update(HASH_BASED_COLLECTION_REF_PATTERN.findall(text_val))
-    out.update(valid_ids.intersection(UUID_ANYWHERE_PATTERN.findall(text_val)))
+    if '"collection_name"' in text_val:
+        hash_based_collections.update(HASH_BASED_COLLECTION_REF_PATTERN.findall(text_val))
+    if valid_ids and len(text_val) >= 36 and "-" in text_val:
+        out.update(valid_ids.intersection(UUID_ANYWHERE_PATTERN.findall(text_val)))
     # A non-UUID id with special chars stores escaped in json, raw in jsonb; match
     # both forms. Over-matching only ever preserves a file.
-    for odd_id in odd_ids:
-        json_escaped_id = json.dumps(odd_id)[1:-1]
-        if odd_id in text_val or json_escaped_id in text_val:
+    pairs = (
+        odd_id_pairs
+        if odd_id_pairs is not None
+        else ((odd_id, json.dumps(odd_id)[1:-1]) for odd_id in odd_ids)
+    )
+    for odd_id, json_escaped_id in pairs:
+        if odd_id not in out and (odd_id in text_val or json_escaped_id in text_val):
             out.add(odd_id)
 
 
@@ -478,6 +560,7 @@ def _collect_file_ids_from_texts(text_values, valid_ids, odd_ids=()):
     during a manual preview or run."""
     found: Set[str] = set()
     hash_based_collections: Set[str] = set()
+    odd_id_pairs = tuple((odd_id, json.dumps(odd_id)[1:-1]) for odd_id in odd_ids)
     for text_val in text_values:
         try:
             collect_file_ids_from_text(
@@ -486,6 +569,7 @@ def _collect_file_ids_from_texts(text_values, valid_ids, odd_ids=()):
                 valid_ids,
                 odd_ids,
                 hash_based_collections=hash_based_collections,
+                odd_id_pairs=odd_id_pairs,
             )
         except Exception as e:
             log.debug(f"Error scanning row text: {e}")
@@ -653,18 +737,34 @@ class VectorDatabaseCleaner(ABC):
             return set()
         return _file_ids_from_metadatas(getattr(result, "metadatas", None))
 
+    def _existing_collections(self) -> Optional[Set[str]]:
+        """Cached set of existing logical collection names, or None when unknown."""
+        return getattr(self, "_known_collections", None)
+
     def present_kb_file_ids(self, kb_ids) -> dict:
         """Return {kb_id: file ids found in that KB's collection}, probed like the memory collections."""
         kb_list = list(kb_ids)
+        existing = self._existing_collections()
         present = {}
-        workers = max(1, min(self._MEMORY_PROBE_WORKERS, len(kb_list)))
+        to_probe = []
+        for kb_id in kb_list:
+            if existing is not None and kb_id not in existing:
+                _prog_tick()
+                present[kb_id] = set()
+            else:
+                to_probe.append(kb_id)
+        if not to_probe:
+            return present
+        workers = max(1, min(self._MEMORY_PROBE_WORKERS, len(to_probe)))
         if workers == 1:
-            for kb_id in kb_list:
+            for kb_id in to_probe:
+                _raise_if_cancelled()
                 _prog_tick()
                 present[kb_id] = self._collection_file_ids(kb_id)
             return present
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for kb_id, file_ids in zip(kb_list, pool.map(self._collection_file_ids, kb_list)):
+            for kb_id, file_ids in zip(to_probe, pool.map(self._collection_file_ids, to_probe)):
+                _raise_if_cancelled()
                 _prog_tick()
                 present[kb_id] = file_ids
         return present
@@ -672,9 +772,12 @@ class VectorDatabaseCleaner(ABC):
     def delete_kb_file_chunks(self, kb_file_ids: dict) -> int:
         """Delete the chunks of the given {kb_id: file ids}; returns the (KB, file) pairs deleted."""
         client = getattr(self, "vector_db_client", None)
+        if client is None:
+            return 0
         deleted = 0
         for kb_id, file_ids in kb_file_ids.items():
             for file_id in file_ids:
+                _raise_if_cancelled()
                 _prog_tick()
                 try:
                     client.delete(collection_name=kb_id, filter={"file_id": file_id})
@@ -753,17 +856,31 @@ class VectorDatabaseCleaner(ABC):
         bulk = self._present_memory_ids_by_user(uid_list)
         if bulk is not None:
             for uid in uid_list:
+                _raise_if_cancelled()
                 if tick:
                     _prog_tick()
                 yield uid, (bulk.get(uid) or set())
             return
 
+        existing = self._existing_collections()
+        to_probe = []
+        for uid in uid_list:
+            if existing is not None and f"user-memory-{uid}" not in existing:
+                if tick:
+                    _prog_tick()
+                yield uid, set()
+            else:
+                to_probe.append(uid)
+        if not to_probe:
+            return
+
         def _probe(uid: str) -> Tuple[str, Set[str]]:
             return uid, (self._collection_point_ids(f"user-memory-{uid}") or set())
 
-        workers = max(1, min(self._MEMORY_PROBE_WORKERS, len(uid_list)))
+        workers = max(1, min(self._MEMORY_PROBE_WORKERS, len(to_probe)))
         if workers == 1:
-            for uid in uid_list:
+            for uid in to_probe:
+                _raise_if_cancelled()
                 if tick:
                     _prog_tick()
                 yield _probe(uid)
@@ -773,7 +890,8 @@ class VectorDatabaseCleaner(ABC):
         # it becomes ready, so progress advances smoothly while many probes run
         # concurrently underneath.
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for uid, present in pool.map(_probe, uid_list):
+            for uid, present in pool.map(_probe, to_probe):
+                _raise_if_cancelled()
                 if tick:
                     _prog_tick()
                 yield uid, present
@@ -790,17 +908,25 @@ class VectorDatabaseCleaner(ABC):
         return total
 
     def cleanup_orphaned_memories(
-        self, user_ids: Set[str], load_memory_ids: Callable[[str], Set[str]]
+        self, user_ids: Set[str], load_memory_ids: Callable[[Set[str]], dict[str, Set[str]]]
     ) -> int:
         """Delete memories whose database row no longer exists, per active user."""
         client = getattr(self, "vector_db_client", None)
         if client is None:
             return 0
+        non_empty = [
+            (uid, present)
+            for uid, present in self._iter_present_memory_ids(user_ids)
+            if present
+        ]
+        if not non_empty:
+            return 0
+        # Bulk-load all valid memory IDs in one DB query after the vector snapshot
+        valid_by_user = load_memory_ids({uid for uid, _ in non_empty})
         deleted = 0
-        for uid, present in self._iter_present_memory_ids(user_ids):
-            if not present:
-                continue
-            valid = load_memory_ids(uid)
+        for uid, present in non_empty:
+            _raise_if_cancelled()
+            valid = valid_by_user.get(uid) or set()
             orphans = [pid for pid in present if pid not in valid]
             if not orphans:
                 continue
@@ -845,18 +971,90 @@ class ChromaDatabaseCleaner(VectorDatabaseCleaner):
         self.deleted_segment_dirs: Set[str] = set()
         self._segment_dirs_by_name: Optional[dict[str, Set[str]]] = None
 
-    def _collection_file_ids(self, collection_name: str) -> Set[str]:
-        """Metadata-only fetch; the unified client's get() would load every document too."""
+    def _collection_point_ids(self, collection_name: str) -> Optional[Set[str]]:
+        """IDs-only paginated fetch; avoids loading documents and metadatas."""
         try:
-            if not self.vector_db_client.has_collection(collection_name):
-                return set()
             collection = self.vector_db_client.client.get_collection(
                 name=collection_name, embedding_function=None
             )
-            return _file_ids_from_metadatas([collection.get(include=["metadatas"])["metadatas"]])
+            ids: Set[str] = set()
+            offset = 0
+            page_size = 10000
+            while True:
+                _raise_if_cancelled()
+                batch = collection.get(include=[], limit=page_size, offset=offset)
+                raw = (batch or {}).get("ids") or []
+                if not raw:
+                    break
+                ids.update(str(i) for i in raw if i)
+                if len(raw) < page_size:
+                    break
+                offset += page_size
+            return ids
+        except PruneCancelled:
+            raise
         except Exception as e:
+            if "does not exist" in str(e).lower() or "not found" in str(e).lower():
+                return None
+            log.debug(f"ChromaDB id fetch failed for {collection_name}: {e}")
+            return super()._collection_point_ids(collection_name)
+
+    def _collection_file_ids(self, collection_name: str) -> Set[str]:
+        """Metadata-only paginated fetch; avoids loading documents and SQLite bind limits."""
+        try:
+            collection = self.vector_db_client.client.get_collection(
+                name=collection_name, embedding_function=None
+            )
+            file_ids: Set[str] = set()
+            offset = 0
+            page_size = 10000
+            while True:
+                _raise_if_cancelled()
+                batch = collection.get(
+                    include=["metadatas"], limit=page_size, offset=offset
+                )
+                metas = (batch or {}).get("metadatas") or []
+                if not metas:
+                    break
+                file_ids.update(_file_ids_from_metadatas([metas]))
+                if len(metas) < page_size:
+                    break
+                offset += page_size
+            return file_ids
+        except PruneCancelled:
+            raise
+        except Exception as e:
+            if "does not exist" in str(e).lower() or "not found" in str(e).lower():
+                return set()
             log.debug(f"ChromaDB metadata fetch failed for {collection_name}: {e}")
             return super()._collection_file_ids(collection_name)
+
+    def delete_kb_file_chunks(self, kb_file_ids: dict) -> int:
+        """Batch stale-file chunk deletes per KB via Chroma $in filter."""
+        client = getattr(self, "vector_db_client", None)
+        if client is None:
+            return 0
+        deleted = 0
+        for kb_id, file_ids in kb_file_ids.items():
+            file_list = list(file_ids)
+            if not file_list:
+                continue
+            batch_start = 0
+            try:
+                collection = client.client.get_collection(
+                    name=kb_id, embedding_function=None
+                )
+                for batch_start in range(0, len(file_list), 500):
+                    _raise_if_cancelled()
+                    batch = file_list[batch_start : batch_start + 500]
+                    collection.delete(where={"file_id": {"$in": batch}})
+                    deleted += len(batch)
+                    _prog_tick(len(batch))
+            except PruneCancelled:
+                raise
+            except Exception:
+                deleted += super().delete_kb_file_chunks({kb_id: file_list[batch_start:]})
+        return deleted
 
     def count_orphaned_collections(
         self,
@@ -1071,6 +1269,7 @@ class ChromaDatabaseCleaner(VectorDatabaseCleaner):
                 cursor = conn.execute("SELECT id, name FROM collections")
                 for collection_id, collection_name in cursor.fetchall():
                     collection_id_to_name[collection_id] = collection_name
+                self._known_collections = set(collection_id_to_name.values())
 
                 # Then, get segment ID to collection mapping (segments are the directory UUIDs)
                 cursor = conn.execute(
@@ -1104,16 +1303,20 @@ class ChromaDatabaseCleaner(VectorDatabaseCleaner):
 
         try:
             with sqlite3.connect(str(self.chroma_db_path)) as conn:
-                # Count orphaned records before cleanup
-                cursor = conn.execute(
+                conn.execute("DROP TABLE IF EXISTS _orphaned_emb_ids")
+                conn.execute(
                     """
-                    SELECT COUNT(*) FROM embeddings
+                    CREATE TEMP TABLE _orphaned_emb_ids AS
+                    SELECT id FROM embeddings
                     WHERE segment_id NOT IN (SELECT id FROM segments)
                 """
                 )
-                orphaned_embeddings = cursor.fetchone()[0]
+                orphaned_embeddings = conn.execute(
+                    "SELECT COUNT(*) FROM _orphaned_emb_ids"
+                ).fetchone()[0]
 
                 if orphaned_embeddings == 0:
+                    conn.execute("DROP TABLE IF EXISTS _orphaned_emb_ids")
                     log.debug("No orphaned ChromaDB embeddings found")
                     return 0
 
@@ -1125,10 +1328,7 @@ class ChromaDatabaseCleaner(VectorDatabaseCleaner):
                 cursor = conn.execute(
                     """
                     DELETE FROM embedding_fulltext_search
-                    WHERE rowid IN (
-                        SELECT id FROM embeddings
-                        WHERE segment_id NOT IN (SELECT id FROM segments)
-                    )
+                    WHERE rowid IN (SELECT id FROM _orphaned_emb_ids)
                 """
                 )
                 fts_deleted = cursor.rowcount
@@ -1138,10 +1338,7 @@ class ChromaDatabaseCleaner(VectorDatabaseCleaner):
                 cursor = conn.execute(
                     """
                     DELETE FROM embedding_metadata
-                    WHERE id IN (
-                        SELECT id FROM embeddings
-                        WHERE segment_id NOT IN (SELECT id FROM segments)
-                    )
+                    WHERE id IN (SELECT id FROM _orphaned_emb_ids)
                 """
                 )
                 metadata_deleted = cursor.rowcount
@@ -1151,11 +1348,12 @@ class ChromaDatabaseCleaner(VectorDatabaseCleaner):
                 cursor = conn.execute(
                     """
                     DELETE FROM embeddings
-                    WHERE segment_id NOT IN (SELECT id FROM segments)
+                    WHERE id IN (SELECT id FROM _orphaned_emb_ids)
                 """
                 )
                 embeddings_deleted = cursor.rowcount
                 cleaned_records += embeddings_deleted
+                conn.execute("DROP TABLE IF EXISTS _orphaned_emb_ids")
 
                 # Clean up orphaned collection and segment metadata
                 cursor = conn.execute(
@@ -1357,77 +1555,90 @@ class PGVectorDatabaseCleaner(VectorDatabaseCleaner):
         try:
             orphaned_collections = self._get_orphaned_collections(load_active_ids)
 
-            if not orphaned_collections:
-                log.debug("No orphaned PGVector collections found")
-                return (0, None)
-
             deleted_count = 0
-            log.info(
-                f"Deleting {len(orphaned_collections)} orphaned PGVector collections"
-            )
-
-            # SIMPLIFIED DELETION: Use existing PGVector client delete method
-            for collection_name in orphaned_collections:
-                try:
-                    # This is @recrudesce's "super easy" approach:
-                    # Just call the existing delete method!
-                    self.vector_db_client.delete(collection_name)
-                    deleted_count += 1
-                    log.debug(f"Deleted PGVector collection: {collection_name}")
-
-                except Exception as e:
-                    log.error(
-                        f"Failed to delete PGVector collection '{collection_name}': {e}"
-                    )
-                    # Continue with other collections even if one fails
-                    continue
+            if orphaned_collections:
+                log.info(
+                    f"Deleting {len(orphaned_collections)} orphaned PGVector collections"
+                )
+                orphaned_list = list(orphaned_collections)
+                for i in range(0, len(orphaned_list), 500):
+                    _raise_if_cancelled()
+                    batch = orphaned_list[i : i + 500]
+                    try:
+                        self.session.execute(
+                            text(
+                                "DELETE FROM document_chunk WHERE collection_name IN :cols"
+                            ).bindparams(bindparam("cols", expanding=True)),
+                            {"cols": batch},
+                        )
+                        self.session.commit()
+                        deleted_count += len(batch)
+                    except Exception as e:
+                        self.session.rollback()
+                        log.warning(
+                            f"Batch PGVector collection delete failed, falling back per collection: {e}"
+                        )
+                        for collection_name in batch:
+                            try:
+                                self.vector_db_client.delete(collection_name)
+                                deleted_count += 1
+                            except Exception as inner_e:
+                                log.error(
+                                    f"Failed to delete PGVector collection '{collection_name}': {inner_e}"
+                                )
+            else:
+                log.debug("No orphaned PGVector collections found")
 
             # CRITICAL: Clean up orphaned chunks within active KB collections
-            # KB collections may contain chunks referencing deleted files
-            # This handles the case where a file is deleted but the KB collection remains active
-            # NOTE: We use the active_file_ids set instead of querying the `file` table directly,
-            # because in split-DB deployments the `file` table lives in a separate database
-            # and cannot be referenced from the vector database.
+            # Runs even when orphaned_collections is empty.
             orphaned_chunks_deleted = 0
             try:
                 if self.session:
                     log.debug("Cleaning orphaned chunks from active KB collections")
-                    # First, find all distinct file_ids referenced by chunks
-                    file_id_result = self.session.execute(
+                    # Index-only eligible scan on idx_document_chunk_file_id (collection_name, vmetadata->>'file_id')
+                    pair_rows = self.session.execute(
                         text("""
-                        SELECT DISTINCT dc.vmetadata->>'file_id' AS file_id
-                        FROM document_chunk dc
-                        WHERE dc.vmetadata ? 'file_id'
-                          AND dc.vmetadata->>'file_id' IS NOT NULL
+                        SELECT DISTINCT collection_name, vmetadata->>'file_id' AS file_id
+                        FROM document_chunk
+                        WHERE vmetadata->>'file_id' IS NOT NULL
                     """)
-                    )
-                    referenced_file_ids = {row[0] for row in file_id_result}
+                    ).fetchall()
                     self.session.rollback()
                     # Reread after listing the chunks: a file embedded since keeps them
                     active_file_ids, _, _ = load_active_ids()
 
-                    # Determine which referenced file_ids are orphaned (not in active set)
-                    orphaned_file_ids = referenced_file_ids - active_file_ids
-                    if orphaned_file_ids:
-                        # Delete chunks referencing orphaned file_ids in batches
-                        orphaned_list = list(orphaned_file_ids)
-                        batch_size = 500
-                        for i in range(0, len(orphaned_list), batch_size):
-                            batch = orphaned_list[i : i + batch_size]
-                            result = self.session.execute(
-                                text("""
-                                    DELETE FROM document_chunk dc
-                                    WHERE dc.vmetadata ? 'file_id'
-                                      AND dc.vmetadata->>'file_id' IN :file_ids
-                                """).bindparams(bindparam("file_ids", expanding=True)),
-                                {"file_ids": batch},
+                    orphans_by_collection: dict[str, list[str]] = {}
+                    for col_name, file_id in pair_rows:
+                        if file_id and str(file_id) not in active_file_ids:
+                            orphans_by_collection.setdefault(col_name, []).append(
+                                str(file_id)
                             )
-                            orphaned_chunks_deleted += result.rowcount
-                        self.session.commit()
+
+                    if orphans_by_collection:
+                        for col_name, file_ids in orphans_by_collection.items():
+                            for i in range(0, len(file_ids), 500):
+                                _raise_if_cancelled()
+                                batch = file_ids[i : i + 500]
+                                result = self.session.execute(
+                                    text("""
+                                        DELETE FROM document_chunk
+                                        WHERE collection_name = :col_name
+                                          AND vmetadata->>'file_id' IN :file_ids
+                                    """).bindparams(
+                                        bindparam("file_ids", expanding=True)
+                                    ),
+                                    {"col_name": col_name, "file_ids": batch},
+                                )
+                                self.session.commit()
+                                orphaned_chunks_deleted += result.rowcount
                     if orphaned_chunks_deleted > 0:
                         log.info(
                             f"Deleted {orphaned_chunks_deleted} orphaned chunks from active collections"
                         )
+            except PruneCancelled:
+                if self.session:
+                    self.session.rollback()
+                raise
             except Exception as e:
                 log.error(f"Failed to clean orphaned chunks: {e}")
                 if self.session:
@@ -1483,6 +1694,7 @@ class PGVectorDatabaseCleaner(VectorDatabaseCleaner):
         expected_collections = self._build_expected_collections(*load_active_ids())
 
         existing_collections = {row[0] for row in result}
+        self._known_collections = existing_collections
         orphaned_collections = existing_collections - expected_collections
 
         log.debug(
@@ -1567,44 +1779,106 @@ class PGVectorDatabaseCleaner(VectorDatabaseCleaner):
             log.debug(f"PGVector file_id fetch failed for {collection_name}: {e}")
             return super()._collection_file_ids(collection_name)
 
-    def _present_memory_ids_by_user(self, uids: "list") -> Optional[dict]:
-        """Enumerate every user's memory point ids in one query.
+    def present_kb_file_ids(self, kb_ids: Set[str]) -> dict:
+        """Batch-fetch {kb_id: file ids} in chunks hitting idx_document_chunk_file_id."""
+        kb_list = [str(k) for k in kb_ids]
+        if not kb_list:
+            return {}
+        if not self.session or text is None:
+            return super().present_kb_file_ids(kb_list)
+        present = {kb_id: set() for kb_id in kb_list}
+        try:
+            for i in range(0, len(kb_list), 500):
+                _raise_if_cancelled()
+                batch = kb_list[i : i + 500]
+                rows = self.session.execute(
+                    text(
+                        "SELECT DISTINCT collection_name, vmetadata->>'file_id' "
+                        "FROM document_chunk "
+                        "WHERE collection_name IN :kbs AND vmetadata->>'file_id' IS NOT NULL"
+                    ).bindparams(bindparam("kbs", expanding=True)),
+                    {"kbs": batch},
+                )
+                for col_name, fid in rows:
+                    if col_name in present and fid:
+                        present[col_name].add(str(fid))
+                _prog_tick(len(batch))
+            self.session.rollback()
+            return present
+        except PruneCancelled:
+            self.session.rollback()
+            raise
+        except Exception as e:
+            self.session.rollback()
+            log.debug(f"PGVector batched KB file_id fetch failed, falling back: {e}")
+            return super().present_kb_file_ids(kb_list)
 
-        Every memory embedding lives as a row in the shared document_chunk
-        table keyed by (collection_name, id), where collection_name is
-        'user-memory-{uid}' and id is the memory row id — the same id space the
-        generic get() exposes. A single scan therefore replaces one existence
-        check plus one heavy per-user get() (which would also load the vector
-        column) for each of potentially thousands of users. Returns None on any
-        failure so the caller falls back to the sequential per-user probe.
-        """
+    def delete_kb_file_chunks(self, kb_file_ids: dict) -> int:
+        """Batch stale-file chunk deletes per KB hitting idx_document_chunk_file_id."""
+        if not self.session or text is None:
+            return super().delete_kb_file_chunks(kb_file_ids)
+        deleted = 0
+        for kb_id, file_ids in kb_file_ids.items():
+            file_list = [str(f) for f in file_ids]
+            batch_start = 0
+            try:
+                for batch_start in range(0, len(file_list), 500):
+                    _raise_if_cancelled()
+                    batch = file_list[batch_start : batch_start + 500]
+                    self.session.execute(
+                        text(
+                            "DELETE FROM document_chunk "
+                            "WHERE collection_name = :kb_id AND vmetadata->>'file_id' IN :fids"
+                        ).bindparams(bindparam("fids", expanding=True)),
+                        {"kb_id": str(kb_id), "fids": batch},
+                    )
+                    self.session.commit()
+                    deleted += len(batch)
+                    _prog_tick(len(batch))
+            except PruneCancelled:
+                self.session.rollback()
+                raise
+            except Exception as e:
+                self.session.rollback()
+                log.debug(f"PGVector batched stale chunk delete failed for {kb_id}, falling back: {e}")
+                deleted += super().delete_kb_file_chunks({kb_id: file_list[batch_start:]})
+        return deleted
+
+    def _present_memory_ids_by_user(self, uids: "list") -> Optional[dict]:
+        """Enumerate every user's memory point ids using batched IN queries on idx_document_chunk_collection_name."""
         if not self.session or text is None:
             return None
 
-        wanted = {str(u) for u in uids}
+        wanted = [str(u) for u in uids]
         if not wanted:
             return {}
 
         prefix = "user-memory-"
         present = {uid: set() for uid in wanted}
+        cols = [f"{prefix}{uid}" for uid in wanted]
         try:
-            rows = self.session.execute(
-                text(
-                    "SELECT collection_name, id FROM document_chunk "
-                    "WHERE collection_name LIKE 'user-memory-%'"
+            for i in range(0, len(cols), 1000):
+                _raise_if_cancelled()
+                batch = cols[i : i + 1000]
+                rows = self.session.execute(
+                    text(
+                        "SELECT collection_name, id FROM document_chunk "
+                        "WHERE collection_name IN :cols"
+                    ).bindparams(bindparam("cols", expanding=True)),
+                    {"cols": batch},
                 )
-            )
-            for collection_name, pid in rows:
-                if not collection_name or pid is None:
-                    continue
-                collection_name = str(collection_name)
-                if not collection_name.startswith(prefix):
-                    continue
-                uid = collection_name[len(prefix) :]
-                bucket = present.get(uid)
-                if bucket is not None:  # only active users we were asked about
-                    bucket.add(str(pid))
+                for collection_name, pid in rows:
+                    if not collection_name or pid is None:
+                        continue
+                    uid = str(collection_name)[len(prefix) :]
+                    bucket = present.get(uid)
+                    if bucket is not None:
+                        bucket.add(str(pid))
             self.session.rollback()  # read-only transaction
+        except PruneCancelled:
+            if self.session:
+                self.session.rollback()
+            raise
         except Exception as e:
             if self.session:
                 self.session.rollback()
@@ -1668,14 +1942,17 @@ class MilvusDatabaseCleaner(VectorDatabaseCleaner):
 
             # Count collections with our prefix that are not expected
             count = 0
+            known = set()
             prefix = f"{self.collection_prefix}_"
             prefix_len = len(self.collection_prefix) + 1
             for collection_name in all_collections:
                 if collection_name.startswith(prefix):
                     # Extract the original name (remove prefix)
-                    original_name = collection_name[prefix_len:]
+                    raw_name = collection_name[prefix_len:]
                     # Restore dashes (Milvus converts - to _)
-                    original_name = original_name.replace("_", "-")
+                    original_name = raw_name.replace("_", "-")
+                    known.add(raw_name)
+                    known.add(original_name)
 
                     if original_name not in expected_collections:
                         count += 1
@@ -1683,6 +1960,7 @@ class MilvusDatabaseCleaner(VectorDatabaseCleaner):
                             f"Found orphaned Milvus collection: {collection_name}"
                         )
 
+            self._known_collections = known
             return count
 
         except Exception as e:
@@ -1702,15 +1980,16 @@ class MilvusDatabaseCleaner(VectorDatabaseCleaner):
 
             deleted_count = 0
             errors = []
+            known = set()
 
             prefix = f"{self.collection_prefix}_"
             prefix_len = len(self.collection_prefix) + 1
             for collection_name in all_collections:
                 if collection_name.startswith(prefix):
                     # Extract the original name (remove prefix)
-                    original_name = collection_name[prefix_len:]
+                    raw_name = collection_name[prefix_len:]
                     # Restore dashes (Milvus converts - to _)
-                    original_name = original_name.replace("_", "-")
+                    original_name = raw_name.replace("_", "-")
 
                     if original_name not in expected_collections:
                         try:
@@ -1726,6 +2005,10 @@ class MilvusDatabaseCleaner(VectorDatabaseCleaner):
                             )
                             log.error(error_msg)
                             errors.append(error_msg)
+                    else:
+                        known.add(raw_name)
+                        known.add(original_name)
+            self._known_collections = known
 
             if deleted_count > 0:
                 log.info(f"Deleted {deleted_count} orphaned Milvus collections")
@@ -1759,6 +2042,72 @@ class MilvusDatabaseCleaner(VectorDatabaseCleaner):
         except Exception as e:
             log.error(f"Error deleting Milvus collection '{collection_name}': {e}")
             return False
+
+    def _milvus_collection_name(self, collection_name: str) -> str:
+        return f"{self.collection_prefix}_{collection_name.replace('-', '_')}"
+
+    def _collection_point_ids(self, collection_name: str) -> Optional[Set[str]]:
+        """IDs-only iterator; avoids fetching document text and metadata."""
+        try:
+            _ensure_milvus_default_connection()
+            full_name = self._milvus_collection_name(collection_name)
+            if not utility.has_collection(full_name):
+                return None
+            collection = Collection(full_name)
+            collection.load()
+            ids: Set[str] = set()
+            iterator = collection.query_iterator(
+                expr="", output_fields=["id"], batch_size=1000
+            )
+            try:
+                while True:
+                    _raise_if_cancelled()
+                    rows = iterator.next()
+                    if not rows:
+                        break
+                    for row in rows:
+                        if row.get("id") is not None:
+                            ids.add(str(row["id"]))
+            finally:
+                iterator.close()
+            return ids
+        except PruneCancelled:
+            raise
+        except Exception as e:
+            log.debug(f"Milvus id fetch failed for {collection_name}: {e}")
+            return super()._collection_point_ids(collection_name)
+
+    def _collection_file_ids(self, collection_name: str) -> Set[str]:
+        """Metadata-only iterator; avoids fetching document text/data."""
+        try:
+            _ensure_milvus_default_connection()
+            full_name = self._milvus_collection_name(collection_name)
+            if not utility.has_collection(full_name):
+                return set()
+            collection = Collection(full_name)
+            collection.load()
+            file_ids: Set[str] = set()
+            iterator = collection.query_iterator(
+                expr="", output_fields=["metadata"], batch_size=1000
+            )
+            try:
+                while True:
+                    _raise_if_cancelled()
+                    rows = iterator.next()
+                    if not rows:
+                        break
+                    for row in rows:
+                        meta = row.get("metadata")
+                        if isinstance(meta, dict) and meta.get("file_id"):
+                            file_ids.add(str(meta["file_id"]))
+            finally:
+                iterator.close()
+            return file_ids
+        except PruneCancelled:
+            raise
+        except Exception as e:
+            log.debug(f"Milvus metadata fetch failed for {collection_name}: {e}")
+            return super()._collection_file_ids(collection_name)
 
     def _build_expected_collections(
         self,
@@ -1998,28 +2347,38 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
                         f"Found {len(orphaned_ids)} orphaned resource_ids in {shared_collection_name}"
                     )
 
-                    # Delete each orphaned resource_id
+                    # Batch-delete safe orphaned resource_ids
+                    safe_ids = []
                     for resource_id in orphaned_ids:
                         if not _MILVUS_RESOURCE_ID_RE.match(str(resource_id)):
                             log.warning(
                                 f"Skipping unsafe resource_id in {shared_collection_name}: {resource_id!r}"
                             )
                             continue
+                        safe_ids.append(str(resource_id))
+
+                    for i in range(0, len(safe_ids), 500):
+                        _raise_if_cancelled()
+                        batch = safe_ids[i : i + 500]
+                        quoted = ", ".join(f"'{rid}'" for rid in batch)
                         try:
-                            # Delete by resource_id filter expression
-                            expr = f"resource_id == '{resource_id}'"
-                            collection.delete(expr)
-                            deleted_count += 1
-                            log.info(
-                                f"Deleted orphaned resource_id from {shared_collection_name}: {resource_id}"
-                            )
+                            collection.delete(f"resource_id in [{quoted}]")
+                            deleted_count += len(batch)
                         except Exception as e:
-                            error_msg = f"Failed to delete resource_id {resource_id} from {shared_collection_name}: {e}"
-                            log.error(error_msg)
-                            errors.append(error_msg)
+                            log.warning(
+                                f"Batch Milvus delete failed in {shared_collection_name}, falling back per id: {e}"
+                            )
+                            for rid in batch:
+                                try:
+                                    collection.delete(f"resource_id == '{rid}'")
+                                    deleted_count += 1
+                                except Exception as inner_e:
+                                    error_msg = f"Failed to delete resource_id {rid} from {shared_collection_name}: {inner_e}"
+                                    log.error(error_msg)
+                                    errors.append(error_msg)
 
                     # Flush after all deletions in this collection
-                    if orphaned_ids:
+                    if safe_ids:
                         collection.flush()
                         log.debug(f"Flushed deletions for {shared_collection_name}")
 
@@ -2078,12 +2437,10 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
                 log.debug(f"Shared collection {mt_collection} does not exist")
                 return True  # Not existing is effectively deleted
 
-            # Delete by resource_id
+            # Delete by resource_id without per-item load/flush (matches Open WebUI's client)
             collection = Collection(mt_collection)
-            collection.load()
             expr = f"resource_id == '{resource_id}'"
             collection.delete(expr)
-            collection.flush()
 
             log.debug(
                 f"Deleted Milvus multitenancy collection: {collection_name} from {mt_collection}"
@@ -2095,6 +2452,88 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
                 f"Error deleting Milvus multitenancy collection '{collection_name}': {e}"
             )
             return False
+
+    def _present_memory_ids_by_user(self, uids: "list") -> Optional[dict]:
+        """Single projection-only scan of the shared memories collection."""
+        wanted = {str(u) for u in uids}
+        if not wanted:
+            return {}
+        mt_collection = f"{self.collection_prefix}_memories"
+        prefix = "user-memory-"
+        present = {uid: set() for uid in wanted}
+        try:
+            _ensure_milvus_default_connection()
+            if not utility.has_collection(mt_collection):
+                return present
+            collection = Collection(mt_collection)
+            collection.load()
+            iterator = collection.query_iterator(
+                expr="", output_fields=["id", "resource_id"], batch_size=1000
+            )
+            try:
+                while True:
+                    _raise_if_cancelled()
+                    rows = iterator.next()
+                    if not rows:
+                        break
+                    for row in rows:
+                        rid = str(row.get("resource_id") or "")
+                        pid = row.get("id")
+                        if pid is None or not rid.startswith(prefix):
+                            continue
+                        uid = rid[len(prefix) :]
+                        bucket = present.get(uid)
+                        if bucket is not None:
+                            bucket.add(str(pid))
+            finally:
+                iterator.close()
+            return present
+        except PruneCancelled:
+            raise
+        except Exception as e:
+            log.debug(f"Milvus MT bulk memory scan failed, falling back: {e}")
+            return None
+
+    def present_kb_file_ids(self, kb_ids: Set[str]) -> dict:
+        """Single projection-only scan of the shared knowledge collection."""
+        kb_set = {str(k) for k in kb_ids}
+        if not kb_set:
+            return {}
+        mt_collection = f"{self.collection_prefix}_knowledge"
+        present = {kb_id: set() for kb_id in kb_set}
+        try:
+            _ensure_milvus_default_connection()
+            if not utility.has_collection(mt_collection):
+                _prog_tick(len(kb_set))
+                return present
+            collection = Collection(mt_collection)
+            collection.load()
+            iterator = collection.query_iterator(
+                expr="", output_fields=["resource_id", "metadata"], batch_size=1000
+            )
+            try:
+                while True:
+                    _raise_if_cancelled()
+                    rows = iterator.next()
+                    if not rows:
+                        break
+                    for row in rows:
+                        rid = str(row.get("resource_id") or "")
+                        bucket = present.get(rid)
+                        if bucket is None:
+                            continue
+                        meta = row.get("metadata")
+                        if isinstance(meta, dict) and meta.get("file_id"):
+                            bucket.add(str(meta["file_id"]))
+            finally:
+                iterator.close()
+            _prog_tick(len(kb_set))
+            return present
+        except PruneCancelled:
+            raise
+        except Exception as e:
+            log.debug(f"Milvus MT bulk KB scan failed, falling back: {e}")
+            return super().present_kb_file_ids(kb_set)
 
     def _build_expected_resource_ids(
         self,
@@ -2181,6 +2620,7 @@ class QdrantDatabaseCleaner(VectorDatabaseCleaner):
             # Get all collections with our prefix
             all_collections = self.client.get_collections().collections
             count = 0
+            known = set()
 
             prefix = f"{self.collection_prefix}_"
             prefix_len = len(self.collection_prefix) + 1
@@ -2189,9 +2629,11 @@ class QdrantDatabaseCleaner(VectorDatabaseCleaner):
                 if collection_name.startswith(prefix):
                     # Remove prefix to get original name
                     original_name = collection_name[prefix_len:]
+                    known.add(original_name)
 
                     if original_name not in expected_collections:
                         count += 1
+            self._known_collections = known
 
         except Exception as e:
             log.error(f"Error counting orphaned Qdrant collections: {e}")
@@ -2209,6 +2651,7 @@ class QdrantDatabaseCleaner(VectorDatabaseCleaner):
             expected_collections = self._build_expected_collections(*load_active_ids())
             deleted_count = 0
             errors = []
+            known = set()
 
             prefix = f"{self.collection_prefix}_"
             prefix_len = len(self.collection_prefix) + 1
@@ -2231,6 +2674,9 @@ class QdrantDatabaseCleaner(VectorDatabaseCleaner):
                             error_msg = f"Failed to delete Qdrant collection {collection_name}: {e}"
                             log.error(error_msg)
                             errors.append(error_msg)
+                    else:
+                        known.add(original_name)
+            self._known_collections = known
 
         except Exception as e:
             error_msg = f"Qdrant cleanup failed: {e}"
@@ -2252,6 +2698,71 @@ class QdrantDatabaseCleaner(VectorDatabaseCleaner):
         except Exception as e:
             log.error(f"Error deleting Qdrant collection {collection_name}: {e}")
             return False
+
+    def _collection_point_ids(self, collection_name: str) -> Optional[Set[str]]:
+        """IDs-only Qdrant scroll; avoids transferring payload text and vectors."""
+        try:
+            full_name = f"{self.collection_prefix}_{collection_name}"
+            if not self.client.collection_exists(collection_name=full_name):
+                return None
+            ids: Set[str] = set()
+            offset = None
+            while True:
+                _raise_if_cancelled()
+                points, next_offset = self.client.scroll(
+                    collection_name=full_name,
+                    limit=1000,
+                    offset=offset,
+                    with_payload=False,
+                    with_vectors=False,
+                )
+                if not points:
+                    break
+                for point in points:
+                    if point.id is not None:
+                        ids.add(str(point.id))
+                if next_offset is None:
+                    break
+                offset = next_offset
+            return ids
+        except PruneCancelled:
+            raise
+        except Exception as e:
+            log.debug(f"Qdrant id scroll failed for {collection_name}: {e}")
+            return super()._collection_point_ids(collection_name)
+
+    def _collection_file_ids(self, collection_name: str) -> Set[str]:
+        """Projection-only Qdrant scroll for metadata.file_id."""
+        try:
+            full_name = f"{self.collection_prefix}_{collection_name}"
+            if not self.client.collection_exists(collection_name=full_name):
+                return set()
+            file_ids: Set[str] = set()
+            offset = None
+            while True:
+                _raise_if_cancelled()
+                points, next_offset = self.client.scroll(
+                    collection_name=full_name,
+                    limit=1000,
+                    offset=offset,
+                    with_payload=["metadata.file_id"],
+                    with_vectors=False,
+                )
+                if not points:
+                    break
+                for point in points:
+                    meta = (point.payload or {}).get("metadata")
+                    if isinstance(meta, dict) and meta.get("file_id"):
+                        file_ids.add(str(meta["file_id"]))
+                if next_offset is None:
+                    break
+                offset = next_offset
+            return file_ids
+        except PruneCancelled:
+            raise
+        except Exception as e:
+            log.debug(f"Qdrant file_id scroll failed for {collection_name}: {e}")
+            return super()._collection_file_ids(collection_name)
 
     def _build_expected_collections(
         self,
@@ -2355,7 +2866,7 @@ class QdrantMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
                             collection_name=collection_name,
                             limit=1000,  # Batch size
                             offset=offset,
-                            with_payload=True,
+                            with_payload=["tenant_id"],
                             with_vectors=False,  # Don't need vectors, save bandwidth
                         )
 
@@ -2429,7 +2940,7 @@ class QdrantMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
                             collection_name=collection_name,
                             limit=1000,  # Batch size
                             offset=offset,
-                            with_payload=True,
+                            with_payload=["tenant_id"],
                             with_vectors=False,
                         )
 
@@ -2486,9 +2997,10 @@ class QdrantMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
                     else:
                         log.info(f"No orphaned tenant_ids found in {collection_name}")
 
-                    for tenant_id in orphaned_tenant_ids:
+                    for i in range(0, len(orphaned_tenant_ids), 500):
+                        _raise_if_cancelled()
+                        batch = orphaned_tenant_ids[i : i + 500]
                         try:
-                            # Delete all points with this tenant_id
                             self.client.delete(
                                 collection_name=collection_name,
                                 points_selector=qdrant_models.FilterSelector(
@@ -2496,22 +3008,39 @@ class QdrantMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
                                         must=[
                                             qdrant_models.FieldCondition(
                                                 key="tenant_id",
-                                                match=qdrant_models.MatchValue(
-                                                    value=tenant_id
-                                                ),
+                                                match=qdrant_models.MatchAny(any=batch),
                                             )
                                         ]
                                     )
                                 ),
                             )
-                            deleted_count += 1
-                            log.debug(
-                                f"Deleted orphaned tenant_id from {collection_name}: {tenant_id}"
-                            )
+                            deleted_count += len(batch)
                         except Exception as e:
-                            error_msg = f"Failed to delete tenant_id {tenant_id} from {collection_name}: {e}"
-                            log.error(error_msg)
-                            errors.append(error_msg)
+                            log.warning(
+                                f"Batch Qdrant delete failed in {collection_name}, falling back per tenant: {e}"
+                            )
+                            for tenant_id in batch:
+                                try:
+                                    self.client.delete(
+                                        collection_name=collection_name,
+                                        points_selector=qdrant_models.FilterSelector(
+                                            filter=qdrant_models.Filter(
+                                                must=[
+                                                    qdrant_models.FieldCondition(
+                                                        key="tenant_id",
+                                                        match=qdrant_models.MatchValue(
+                                                            value=tenant_id
+                                                        ),
+                                                    )
+                                                ]
+                                            )
+                                        ),
+                                    )
+                                    deleted_count += 1
+                                except Exception as inner_e:
+                                    error_msg = f"Failed to delete tenant_id {tenant_id} from {collection_name}: {inner_e}"
+                                    log.error(error_msg)
+                                    errors.append(error_msg)
 
                 except Exception as e:
                     error_msg = (
@@ -2571,6 +3100,90 @@ class QdrantMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
         except Exception as e:
             log.error(f"Error deleting Qdrant tenant_id {collection_name}: {e}")
             return False
+
+    def _present_memory_ids_by_user(self, uids: "list") -> Optional[dict]:
+        """Single projection-only scroll of the shared memories collection."""
+        wanted = {str(u) for u in uids}
+        if not wanted:
+            return {}
+        mt_collection = f"{self.collection_prefix}_memories"
+        prefix = "user-memory-"
+        present = {uid: set() for uid in wanted}
+        try:
+            if not self.client.collection_exists(collection_name=mt_collection):
+                return present
+            offset = None
+            while True:
+                _raise_if_cancelled()
+                points, next_offset = self.client.scroll(
+                    collection_name=mt_collection,
+                    limit=1000,
+                    offset=offset,
+                    with_payload=["tenant_id"],
+                    with_vectors=False,
+                )
+                if not points:
+                    break
+                for point in points:
+                    tid = str((point.payload or {}).get("tenant_id") or "")
+                    if not tid.startswith(prefix) or point.id is None:
+                        continue
+                    uid = tid[len(prefix) :]
+                    bucket = present.get(uid)
+                    if bucket is not None:
+                        bucket.add(str(point.id))
+                if next_offset is None:
+                    break
+                offset = next_offset
+            return present
+        except PruneCancelled:
+            raise
+        except Exception as e:
+            log.debug(f"Qdrant MT bulk memory scroll failed, falling back: {e}")
+            return None
+
+    def present_kb_file_ids(self, kb_ids: Set[str]) -> dict:
+        """Single projection-only scroll of the shared knowledge collection."""
+        kb_set = {str(k) for k in kb_ids}
+        if not kb_set:
+            return {}
+        mt_collection = f"{self.collection_prefix}_knowledge"
+        present = {kb_id: set() for kb_id in kb_set}
+        try:
+            if not self.client.collection_exists(collection_name=mt_collection):
+                _prog_tick(len(kb_set))
+                return present
+            offset = None
+            while True:
+                _raise_if_cancelled()
+                points, next_offset = self.client.scroll(
+                    collection_name=mt_collection,
+                    limit=1000,
+                    offset=offset,
+                    with_payload=["tenant_id", "metadata.file_id"],
+                    with_vectors=False,
+                )
+                if not points:
+                    break
+                for point in points:
+                    payload = point.payload or {}
+                    tid = str(payload.get("tenant_id") or "")
+                    bucket = present.get(tid)
+                    if bucket is None:
+                        continue
+                    meta = payload.get("metadata")
+                    if isinstance(meta, dict) and meta.get("file_id"):
+                        bucket.add(str(meta["file_id"]))
+                if next_offset is None:
+                    break
+                offset = next_offset
+            _prog_tick(len(kb_set))
+            return present
+        except PruneCancelled:
+            raise
+        except Exception as e:
+            log.debug(f"Qdrant MT bulk KB scroll failed, falling back: {e}")
+            return super().present_kb_file_ids(kb_set)
 
     def _build_expected_tenant_ids(
         self,
@@ -2850,9 +3463,25 @@ async def stream_rows(db, *columns, filter_clause=None, batch_size=5000):
             break
 
 
-async def _count_rows(db, table, filter_clause=None) -> int:
-    """Cheap COUNT(*) used only for progress totals."""
+async def _count_rows(db, table, filter_clause=None) -> Optional[int]:
+    """Cheap COUNT(*) used only for progress totals; skipped when UI progress is inactive."""
+    if not _PROGRESS.get("active"):
+        return None
     try:
+        if filter_clause is None and db.bind is not None and "postgresql" in str(db.bind.url):
+            table_name = getattr(table, "__tablename__", None)
+            if table_name:
+                est = (
+                    await db.execute(
+                        text(
+                            "SELECT reltuples::bigint FROM pg_class "
+                            "WHERE relname = :t AND pg_table_is_visible(oid)"
+                        ),
+                        {"t": table_name},
+                    )
+                ).scalar_one_or_none()
+                if est is not None and est > 0:
+                    return int(est)
         stmt = select(func.count()).select_from(table)
         if filter_clause is not None:
             stmt = stmt.where(filter_clause)
@@ -2862,14 +3491,15 @@ async def _count_rows(db, table, filter_clause=None) -> int:
 
 
 # Direct Open WebUI imports — this module runs inside the Open WebUI process.
-from open_webui.models.users import User, UserModel, Users
+from open_webui.models.users import User
+from open_webui.models.groups import Group
 from open_webui.models.auths import Auths
-from open_webui.models.chats import Chat, Chats
+from open_webui.models.chats import Chat, ChatFile
 from open_webui.models.chat_messages import ChatMessage
 from open_webui.models.messages import Message, MessageReaction
 from open_webui.models.memories import Memory, Memories
 from open_webui.models.oauth_sessions import OAuthSessions
-from open_webui.models.files import File, Files
+from open_webui.models.files import File
 from open_webui.models.notes import Note, Notes
 from open_webui.models.prompts import Prompt, Prompts
 from open_webui.models.models import Model, Models
@@ -2877,7 +3507,7 @@ from open_webui.models.knowledge import Knowledge, KnowledgeFile, Knowledges
 from open_webui.models.functions import Function, Functions
 from open_webui.models.tools import Tool, Tools
 from open_webui.models.skills import Skill, Skills
-from open_webui.models.folders import Folder, Folders, FolderModel
+from open_webui.models.folders import Folder
 from open_webui.internal.db import get_async_db, get_async_db_context
 from open_webui.config import CACHE_DIR, UPLOAD_DIR, STORAGE_PROVIDER
 from open_webui.config import (
@@ -2887,6 +3517,27 @@ from open_webui.config import (
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.storage.provider import Storage
 from open_webui.events import EVENTS, publish_event
+
+try:
+    from open_webui.models.shared_chats import SharedChat
+except ImportError:
+    SharedChat = None
+try:
+    from open_webui.models.chat_views import ChatViewState
+except ImportError:
+    ChatViewState = None
+try:
+    from open_webui.models.comments import delete_resource_comments
+except ImportError:
+    delete_resource_comments = None
+try:
+    from open_webui.models.tags import delete_resource_tags
+except ImportError:
+    delete_resource_tags = None
+try:
+    from open_webui.models.notifications import emit_changes
+except ImportError:
+    emit_changes = None
 
 try:
     from open_webui.config import S3_KEY_PREFIX
@@ -2961,7 +3612,46 @@ def get_sync_engine():
 
 
 
-async def get_memory_ids_by_user(active_user_ids: Optional[Set[str]] = None) -> dict:
+async def get_all_user_ids() -> Set[str]:
+    """Return all user ids via PK-only scan (avoids full User ORM + avatar/JSON deserialization)."""
+    async def _scan():
+        async with get_async_db_context() as db:
+            return {str(uid) async for (uid,) in stream_rows(db, User.id)}
+
+    return await retry_on_db_lock(_scan)
+
+
+async def get_user_activity_rows() -> list[tuple[str, Optional[str], Optional[int]]]:
+    """Return [(id, role, last_active_at)] without loading avatars or JSON columns."""
+    async def _scan():
+        async with get_async_db_context() as db:
+            return [
+                (str(uid), role, last_active_at)
+                async for uid, role, last_active_at in stream_rows(
+                    db, User.id, User.role, User.last_active_at
+                )
+            ]
+
+    return await retry_on_db_lock(_scan)
+
+
+async def get_first_user_id() -> Optional[str]:
+    """Return the primary admin id (earliest user), matching Open WebUI's delete guard."""
+    async def _query():
+        async with get_async_db_context() as db:
+            uid = (
+                await db.execute(select(User.id).order_by(User.created_at).limit(1))
+            ).scalar_one_or_none()
+            return str(uid) if uid is not None else None
+
+    return await retry_on_db_lock(_query)
+
+
+async def get_memory_ids_by_user(
+    active_user_ids: Optional[Set[str]] = None,
+    *,
+    return_orphan_count: bool = False,
+):
     """Return {user_id: {memory_id, ...}} for reconciling memory vector points.
 
     When active_user_ids is given, the result is keyed by exactly those users
@@ -2971,14 +3661,18 @@ async def get_memory_ids_by_user(active_user_ids: Optional[Set[str]] = None) -> 
 
     async def _scan():
         result = {}
+        orphan_rows = 0
         if active_user_ids is not None:
             result = {str(uid): set() for uid in active_user_ids}
         async with get_async_db() as db:
             async for mid, uid in stream_rows(db, Memory.id, Memory.user_id):
                 uid_str = str(uid)
                 if active_user_ids is not None and uid_str not in result:
+                    orphan_rows += 1
                     continue
                 result.setdefault(uid_str, set()).add(str(mid))
+        if return_orphan_count:
+            return result, orphan_rows
         return result
 
     return await retry_on_db_lock(_scan)
@@ -3005,14 +3699,9 @@ async def get_kb_user_map() -> dict:
     return await retry_on_db_lock(_scan)
 
 
-async def _get_folder_ids_with_subfolders(
-    db: Optional[AsyncSession], folder_ids: Set[str]
+def _expand_folder_subfolders(
+    children_by_parent: dict[str, list[str]], folder_ids: Set[str]
 ) -> Set[str]:
-    """The given folders plus every folder below them, at any depth."""
-    children_by_parent = {}
-    async for folder_id, parent_id in stream_rows(db, Folder.id, Folder.parent_id):
-        if parent_id:
-            children_by_parent.setdefault(parent_id, []).append(folder_id)
     seen = set(folder_ids)
     pending = list(folder_ids)
     while pending:
@@ -3023,54 +3712,77 @@ async def _get_folder_ids_with_subfolders(
     return seen
 
 
-async def get_shared_resource_ids(
-    resource_type: str, active_user_ids: Set[str]
+async def _get_folder_ids_with_subfolders(
+    db: Optional[AsyncSession], folder_ids: Set[str]
 ) -> Set[str]:
-    """Resource ids of the given type (folders with their subfolders) that a LIVING principal can still reach.
+    """The given folders plus every folder below them, at any depth."""
+    children_by_parent = {}
+    async for folder_id, parent_id in stream_rows(db, Folder.id, Folder.parent_id):
+        if parent_id:
+            children_by_parent.setdefault(str(parent_id), []).append(str(folder_id))
+    return _expand_folder_subfolders(children_by_parent, folder_ids)
 
-    A grant keeps a resource shared when its principal is a live user, an
-    existing group (groups outlive their members), or the public '*' wildcard.
-    Grants pointing only at deleted users or vanished groups do not count, so
-    a once-shared resource nobody alive can open is treated as private.
-    Raises on unexpected errors: failing open here would delete shared data.
-    """
-    if AccessGrant is None:
-        return set()
+
+async def get_all_shared_resource_ids(
+    resource_types: list[str],
+    active_user_ids: Set[str],
+    *,
+    expand_folders: bool = True,
+) -> dict[str, Set[str]]:
+    """Batch-load shared resource ids for multiple resource_types in one query."""
+    out: dict[str, Set[str]] = {rt: set() for rt in resource_types}
+    if AccessGrant is None or not resource_types:
+        return out
     try:
         async with get_async_db_context() as db:
-            live_group_ids = set()
+            live_group_ids: Set[str] = set()
             try:
-                result = await db.execute(text('SELECT id FROM "group"'))
+                result = await db.execute(select(Group.id))
                 live_group_ids = {str(row[0]) for row in result.fetchall()}
             except _TABLE_MISSING_ERRORS as e:
                 if not _is_table_missing_error(e):
                     raise
 
-            shared: Set[str] = set()
             result = await db.execute(
-                text(
-                    "SELECT resource_id, principal_type, principal_id "
-                    "FROM access_grant WHERE resource_type = :rt"
-                ),
-                {"rt": resource_type},
+                select(
+                    AccessGrant.resource_type,
+                    AccessGrant.resource_id,
+                    AccessGrant.principal_type,
+                    AccessGrant.principal_id,
+                ).where(AccessGrant.resource_type.in_(resource_types))
             )
-            for rid, ptype, pid in result.fetchall():
+            for rtype, rid, ptype, pid in result.fetchall():
                 pid_str = str(pid)
                 if ptype == "user" and (pid_str == "*" or pid_str in active_user_ids):
-                    shared.add(str(rid))
+                    out[rtype].add(str(rid))
                 elif ptype == "group" and pid_str in live_group_ids:
-                    shared.add(str(rid))
-            if resource_type == "folder" and shared:
-                shared = await _get_folder_ids_with_subfolders(db, shared)
-            return shared
+                    out[rtype].add(str(rid))
+            if expand_folders and "folder" in out and out["folder"]:
+                out["folder"] = await _get_folder_ids_with_subfolders(db, out["folder"])
+            return out
     except _TABLE_MISSING_ERRORS as e:
         if _is_table_missing_error(e):
             log.debug(f"access_grant table does not exist: {e}")
-            return set()
+            return out
         raise
 
 
-async def get_preserved_kb_ids(form_data, active_user_ids: Set[str]) -> Set[str]:
+async def get_shared_resource_ids(
+    resource_type: str, active_user_ids: Set[str]
+) -> Set[str]:
+    """Resource ids of the given type (folders with their subfolders) that a LIVING principal can still reach."""
+    return (await get_all_shared_resource_ids([resource_type], active_user_ids))[
+        resource_type
+    ]
+
+
+async def get_preserved_kb_ids(
+    form_data,
+    active_user_ids: Set[str],
+    *,
+    kb_map: Optional[dict] = None,
+    shared_kbs: Optional[Set[str]] = None,
+) -> Set[str]:
     """The single KB preservation decision every consumer follows.
 
     Preserved = owned by a live user, plus ALL ghost KBs when orphaned-KB
@@ -3079,7 +3791,8 @@ async def get_preserved_kb_ids(form_data, active_user_ids: Set[str]) -> Set[str]
     exemption is on. File references, vector collections, metadata embeddings
     and the deletion loop all consume this one set.
     """
-    kb_map = await get_kb_user_map()
+    if kb_map is None:
+        kb_map = await get_kb_user_map()
     preserved = {kb_id for kb_id, uid in kb_map.items() if uid in active_user_ids}
     ghost = set(kb_map) - preserved
 
@@ -3087,7 +3800,11 @@ async def get_preserved_kb_ids(form_data, active_user_ids: Set[str]) -> Set[str]
         return set(kb_map)
 
     if ghost and getattr(form_data, "exempt_shared_orphaned_knowledge_bases", True):
-        shared = await get_shared_resource_ids("knowledge", active_user_ids)
+        shared = (
+            shared_kbs
+            if shared_kbs is not None
+            else await get_shared_resource_ids("knowledge", active_user_ids)
+        )
         kept = ghost & shared
         if kept:
             sample = sorted(kept)[:10]
@@ -3101,44 +3818,93 @@ async def get_preserved_kb_ids(form_data, active_user_ids: Set[str]) -> Set[str]
 
 
 async def get_preserved_folder_ids(
-    form_data: PruneDataForm, active_user_ids: Set[str]
+    form_data: PruneDataForm,
+    active_user_ids: Set[str],
+    *,
+    shared_folders: Optional[Set[str]] = None,
 ) -> Set[str]:
-    """Folders living users own plus shared folders this run keeps, with subfolders."""
-    preserved_folder_ids = set()
+    """Folders living users own plus shared folders this run keeps, with subfolders (single Folder scan)."""
+    seed_folder_ids: Set[str] = set()
     if (
         not form_data.delete_orphaned_folders
         or form_data.exempt_shared_orphaned_folders
     ):
-        preserved_folder_ids = await get_shared_resource_ids("folder", active_user_ids)
+        if shared_folders is not None:
+            seed_folder_ids = set(shared_folders)
+        else:
+            seed_folder_ids = (
+                await get_all_shared_resource_ids(
+                    ["folder"], active_user_ids, expand_folders=False
+                )
+            )["folder"]
 
-    owned_folder_ids = set()
+    children_by_parent: dict[str, list[str]] = {}
     async with get_async_db_context() as db:
-        async for folder_id, owner_id in stream_rows(db, Folder.id, Folder.user_id):
+        async for folder_id, parent_id, owner_id in stream_rows(
+            db, Folder.id, Folder.parent_id, Folder.user_id
+        ):
+            fid = str(folder_id)
+            if parent_id:
+                children_by_parent.setdefault(str(parent_id), []).append(fid)
             if str(owner_id) in active_user_ids:
-                owned_folder_ids.add(str(folder_id))
-        preserved_folder_ids |= await _get_folder_ids_with_subfolders(
-            db, owned_folder_ids
-        )
-    return preserved_folder_ids
+                seed_folder_ids.add(fid)
+    return _expand_folder_subfolders(children_by_parent, seed_folder_ids)
 
 
 async def get_preserved_note_ids(
     form_data: PruneDataForm,
     active_user_ids: Set[str],
     preserved_folder_ids: Set[str],
+    *,
+    shared_notes: Optional[Set[str]] = None,
 ) -> Set[str]:
     """Notes to keep: shared while their toggle is on, or in a kept folder."""
     preserved = set()
     if form_data.exempt_shared_orphaned_notes:
-        preserved = await get_shared_resource_ids("note", active_user_ids)
-    if not hasattr(Note, "folder_id"):
+        preserved = (
+            set(shared_notes)
+            if shared_notes is not None
+            else await get_shared_resource_ids("note", active_user_ids)
+        )
+    if not hasattr(Note, "folder_id") or not preserved_folder_ids:
         return preserved
 
     async with get_async_db_context() as db:
-        async for note_id, folder_id in stream_rows(db, Note.id, Note.folder_id):
-            if folder_id and str(folder_id) in preserved_folder_ids:
+        async for note_id, folder_id in stream_rows(
+            db, Note.id, Note.folder_id, filter_clause=Note.folder_id.isnot(None)
+        ):
+            if str(folder_id) in preserved_folder_ids:
                 preserved.add(str(note_id))
     return preserved
+
+
+async def _scan_file_metadata(grace_hours: int) -> dict:
+    """Single scan of the file table returning all_ids, active_paths, recent_ids and grace_protected_ids."""
+    grace_cutoff = int(time.time()) - max(0, int(grace_hours or 0)) * 3600
+    all_ids: Set[str] = set()
+    active_paths: Set[str] = set()
+    recent_ids: Set[str] = set()
+    grace_protected_ids: Set[str] = set()
+    async with get_async_db_context() as db:
+        async for fid, path, created_at, updated_at in stream_rows(
+            db, File.id, File.path, File.created_at, File.updated_at
+        ):
+            fid_str = str(fid)
+            all_ids.add(fid_str)
+            if path:
+                active_paths.add(path)
+                active_paths.add(os.path.normpath(path))
+                active_paths.add(os.path.basename(path))
+            if created_at is not None and created_at > grace_cutoff:
+                grace_protected_ids.add(fid_str)
+            if updated_at is not None and updated_at > grace_cutoff:
+                recent_ids.add(fid_str)
+    return {
+        "all_ids": all_ids,
+        "active_paths": active_paths,
+        "recent_ids": recent_ids,
+        "grace_protected_ids": grace_protected_ids,
+    }
 
 
 async def get_all_file_row_ids() -> Set[str]:
@@ -3155,7 +3921,7 @@ async def get_all_file_row_ids() -> Set[str]:
 
 async def get_current_active_kb_ids(form_data: PruneDataForm) -> Set[str]:
     """Preserved KB ids against the current user list."""
-    active_user_ids = {str(user.id) for user in (await Users.get_users())["users"]}
+    active_user_ids = await get_all_user_ids()
     return await get_preserved_kb_ids(form_data, active_user_ids)
 
 
@@ -3163,7 +3929,7 @@ async def get_current_active_ids(
     form_data: PruneDataForm, referenced: dict[str, Set[str]]
 ) -> Tuple[Set[str], Set[str], Set[str]]:
     """Current (file row, preserved KB plus referenced web page, user) ids for the vector cleanup."""
-    active_user_ids = {str(user.id) for user in (await Users.get_users())["users"]}
+    active_user_ids = await get_all_user_ids()
     active_kb_ids = await get_preserved_kb_ids(form_data, active_user_ids)
     if "hash_based_collections" not in referenced:  # one reference scan per run
         _, referenced["hash_based_collections"] = await get_active_file_ids(
@@ -3177,15 +3943,26 @@ async def get_current_active_ids(
     )
 
 
-async def get_user_memory_ids(user_id: str) -> Set[str]:
-    async def _scan():
-        async with get_async_db_context() as db:
-            result = await db.execute(
-                select(Memory.id).where(Memory.user_id == user_id)
-            )
-            return {str(row[0]) for row in result}
-
-    return await retry_on_db_lock(_scan)
+def _needed_shared_resource_types(form_data: PruneDataForm) -> list[str]:
+    """Resource types whose shared-exemption grants this pass needs to inspect."""
+    needed = []
+    for rtype, enabled_flag, exempt_flag in (
+        ("knowledge", form_data.delete_orphaned_knowledge_bases, getattr(form_data, "exempt_shared_orphaned_knowledge_bases", True)),
+        ("model", form_data.delete_orphaned_models, getattr(form_data, "exempt_shared_orphaned_models", True)),
+        ("prompt", form_data.delete_orphaned_prompts, getattr(form_data, "exempt_shared_orphaned_prompts", True)),
+        ("tool", form_data.delete_orphaned_tools, getattr(form_data, "exempt_shared_orphaned_tools", True)),
+        ("skill", form_data.delete_orphaned_skills, getattr(form_data, "exempt_shared_orphaned_skills", True)),
+    ):
+        if enabled_flag and exempt_flag:
+            needed.append(rtype)
+    if (form_data.delete_orphaned_notes or form_data.delete_orphaned_folders) and (
+        not form_data.delete_orphaned_folders
+        or form_data.exempt_shared_orphaned_folders
+    ):
+        needed.append("folder")
+    if form_data.delete_orphaned_notes and form_data.exempt_shared_orphaned_notes:
+        needed.append("note")
+    return needed
 
 
 def _blocking_on_loop(coroutine_function: Callable[..., Any]) -> Callable[..., Any]:
@@ -3196,38 +3973,55 @@ def _blocking_on_loop(coroutine_function: Callable[..., Any]) -> Callable[..., A
     ).result()
 
 
-async def _file_is_linked(file_id: str) -> bool:
-    """Whether a chat, knowledge base or channel links the file right now."""
-
-    async def _scan():
-        async with get_async_db_context() as db:
-            for query in (
-                "SELECT 1 FROM chat_file cf JOIN chat c ON c.id = cf.chat_id "
-                "WHERE cf.file_id = :file_id LIMIT 1",
-                "SELECT 1 FROM knowledge_file kf JOIN knowledge k ON k.id = kf.knowledge_id "
-                "WHERE kf.file_id = :file_id LIMIT 1",
-                "SELECT 1 FROM channel_file cf JOIN channel c ON c.id = cf.channel_id "
-                "WHERE cf.file_id = :file_id AND (cf.message_id IS NULL "
-                "OR EXISTS (SELECT 1 FROM message m WHERE m.id = cf.message_id)) LIMIT 1",
-            ):
-                result = await db.execute(text(query), {"file_id": file_id})
-                if result.first() is not None:
-                    return True
-        return False
-
-    return await retry_on_db_lock(_scan)
+async def _linked_file_ids_in_batch(
+    db: AsyncSession, file_ids: list[str]
+) -> Set[str]:
+    """Return the subset of file_ids linked by a chat, knowledge base or channel right now."""
+    if not file_ids:
+        return set()
+    linked: Set[str] = set()
+    for query in (
+        "SELECT DISTINCT cf.file_id FROM chat_file cf JOIN chat c ON c.id = cf.chat_id "
+        "WHERE cf.file_id IN :file_ids",
+        "SELECT DISTINCT kf.file_id FROM knowledge_file kf JOIN knowledge k ON k.id = kf.knowledge_id "
+        "WHERE kf.file_id IN :file_ids",
+        "SELECT DISTINCT cf.file_id FROM channel_file cf JOIN channel c ON c.id = cf.channel_id "
+        "WHERE cf.file_id IN :file_ids AND (cf.message_id IS NULL "
+        "OR EXISTS (SELECT 1 FROM message m WHERE m.id = cf.message_id))",
+    ):
+        result = await db.execute(
+            text(query).bindparams(bindparam("file_ids", expanding=True)),
+            {"file_ids": file_ids},
+        )
+        for (fid,) in result.fetchall():
+            if fid:
+                linked.add(str(fid))
+    return linked
 
 
 async def _owner_is_gone(
-    owner_id, active_user_ids: Set[str], owner_checks: dict[str, bool]
+    owner_id,
+    active_user_ids: Set[str],
+    owner_checks: dict[str, bool],
+    db: Optional[AsyncSession] = None,
 ) -> bool:
     """True when the owner is in neither the snapshot nor the current user list."""
+    if owner_id is None:
+        return True
     owner_id = str(owner_id)
     if owner_id in active_user_ids:
         return False
     if owner_id not in owner_checks:
-        owner = await retry_on_db_lock(lambda: Users.get_user_by_id(owner_id))
-        owner_checks[owner_id] = owner is None
+        async def _exists():
+            async with get_async_db_context(db) as session:
+                row = (
+                    await session.execute(
+                        select(User.id).where(User.id == owner_id).limit(1)
+                    )
+                ).first()
+                return row is None
+
+        owner_checks[owner_id] = await retry_on_db_lock(_exists)
     return owner_checks[owner_id]
 
 
@@ -3271,14 +4065,21 @@ async def get_recent_file_ids(grace_hours: int) -> Set[str]:
         return recent
 
 
-async def get_stale_kb_file_ids(vector_cleaner, active_kb_ids: Set[str], grace_hours: int) -> dict:
+async def get_stale_kb_file_ids(
+    vector_cleaner,
+    active_kb_ids: Set[str],
+    grace_hours: int,
+    *,
+    recent_file_ids: Optional[Set[str]] = None,
+) -> dict:
     """Return {kb_id: file ids} whose chunks sit in the KB collection without a knowledge_file link."""
     # Vector snapshot first: a file is embedded before it is linked, and the
     # grace window covers the touch that lands between the two.
     _prog_stage("Reading knowledge base embeddings", len(active_kb_ids))
     present = await asyncio.to_thread(vector_cleaner.present_kb_file_ids, active_kb_ids)
     kb_file_ids = await get_kb_file_ids(active_kb_ids)
-    recent_file_ids = await get_recent_file_ids(grace_hours)
+    if recent_file_ids is None:
+        recent_file_ids = await get_recent_file_ids(grace_hours)
     stale = {}
     for kb_id, file_ids in present.items():
         extra = file_ids - kb_file_ids[kb_id] - recent_file_ids
@@ -3308,18 +4109,9 @@ async def cleanup_dangling_junction_rows() -> int:
     """
     deleted = 0
     statements = [
-        (
-            "chat_file",
-            "DELETE FROM chat_file WHERE chat_id NOT IN (SELECT id FROM chat)",
-        ),
-        (
-            "knowledge_file",
-            "DELETE FROM knowledge_file WHERE knowledge_id NOT IN (SELECT id FROM knowledge)",
-        ),
-        (
-            "channel_file",
-            "DELETE FROM channel_file WHERE channel_id NOT IN (SELECT id FROM channel)",
-        ),
+        _dangling_row_statement("chat_file", "chat_id", "chat"),
+        _dangling_row_statement("knowledge_file", "knowledge_id", "knowledge"),
+        _dangling_row_statement("channel_file", "channel_id", "channel"),
         _dangling_row_statement("chat_file", "file_id", "file"),
         _dangling_row_statement("knowledge_file", "file_id", "file"),
         _dangling_row_statement("channel_file", "file_id", "file"),
@@ -3332,80 +4124,83 @@ async def cleanup_dangling_junction_rows() -> int:
         _dangling_row_statement("knowledge_directory", "knowledge_id", "knowledge"),
         _dangling_row_statement("channel_member", "channel_id", "channel"),
         _dangling_row_statement("channel_webhook", "channel_id", "channel"),
-        # On SQLite, chats deleted with their folder on 0.11.3 leave share snapshots behind
+        # On SQLite, chats deleted with their folder leave share snapshots behind
         _dangling_row_statement("shared_chat", "chat_id", "chat"),
     ]
-    for table, stmt in statements:
-        try:
-            async with get_async_db_context() as db:
-                result = await db.execute(text(stmt))
+    async with get_async_db_context() as db:
+        for table, stmt in statements:
+            try:
+                async with db.begin_nested():
+                    result = await db.execute(text(stmt))
                 await db.commit()
                 if result.rowcount and result.rowcount > 0:
                     deleted += result.rowcount
                     log.info(f"Deleted {result.rowcount} dangling {table} rows")
-        except _TABLE_MISSING_ERRORS as e:
-            if _is_table_missing_error(e):
-                log.debug(f"{table} hygiene skipped (table missing): {e}")
-            else:
-                raise
+            except _TABLE_MISSING_ERRORS as e:
+                if _is_table_missing_error(e):
+                    log.debug(f"{table} hygiene skipped (table missing): {e}")
+                else:
+                    raise
     return deleted
 
 
-# API Compatibility Helpers
-async def get_all_folders(db: Optional[AsyncSession] = None):
-    """
-    Get all folders from database.
-    Compatibility helper for newer Folders API that doesn't have get_all_folders().
-
-    Args:
-        db: Optional database session to reuse (for efficient bulk operations)
-    """
-    try:
-        # Try new API first - if get_all_folders exists, use it
-        if hasattr(Folders, "get_all_folders"):
-            # Check if the method supports db parameter
-            if "db" in inspect.signature(Folders.get_all_folders).parameters:
-                return await Folders.get_all_folders(db=db)
-            else:
-                return await Folders.get_all_folders()
-
-        # Otherwise query directly from database
-        async with get_async_db_context(db) as session:
-            result = await session.execute(select(Folder))
-            folders = result.scalars().all()
-            # Convert to FolderModel instances
-            return [FolderModel.model_validate(f) for f in folders]
-    except Exception as e:
-        log.error(f"Error getting all folders: {e}")
-        return []
-
-
 def _is_inactive_user(
-    user: UserModel, cutoff_time: int, exempt_admin: bool, exempt_pending: bool
+    user,
+    cutoff_time: int,
+    exempt_admin: bool,
+    exempt_pending: bool,
+    primary_admin_id: Optional[str] = None,
 ) -> bool:
     """The inactive-user rule, shared by count, delete and preview."""
-    if exempt_admin and user.role == "admin":
+    if isinstance(user, tuple):
+        uid, role, last_active_at = user
+    else:
+        uid, role, last_active_at = user.id, user.role, user.last_active_at
+    if primary_admin_id is not None and str(uid) == primary_admin_id:
         return False
-    if exempt_pending and user.role == "pending":
+    if exempt_admin and role == "admin":
         return False
-    return user.last_active_at < cutoff_time
+    if exempt_pending and role == "pending":
+        return False
+    if last_active_at is None:
+        return False
+    return last_active_at < cutoff_time
+
+
+def _inactive_user_sql_conditions(
+    cutoff_time: int,
+    exempt_admin: bool,
+    exempt_pending: bool,
+    primary_admin_id: Optional[str] = None,
+) -> list:
+    conditions = [User.last_active_at.isnot(None), User.last_active_at < cutoff_time]
+    if primary_admin_id is not None:
+        conditions.append(User.id != primary_admin_id)
+    if exempt_admin:
+        conditions.append(or_(User.role != "admin", User.role == None))
+    if exempt_pending:
+        conditions.append(or_(User.role != "pending", User.role == None))
+    return conditions
 
 
 def _active_user_ids_excluding_inactive(
-    all_users: list, form_data: PruneDataForm
+    all_users: list,
+    form_data: PruneDataForm,
+    primary_admin_id: Optional[str] = None,
 ) -> Set[str]:
     """Current user ids minus the users the inactive-user rule would delete."""
     if form_data.delete_inactive_users_days is None:
-        return {str(user.id) for user in all_users}
+        return {str(u[0] if isinstance(u, tuple) else u.id) for u in all_users}
     cutoff_time = int(time.time()) - form_data.delete_inactive_users_days * 86400
     return {
-        str(user.id)
-        for user in all_users
+        str(u[0] if isinstance(u, tuple) else u.id)
+        for u in all_users
         if not _is_inactive_user(
-            user,
+            u,
             cutoff_time,
             form_data.exempt_admin_users,
             form_data.exempt_pending_users,
+            primary_admin_id=primary_admin_id,
         )
     }
 
@@ -3415,6 +4210,7 @@ async def count_inactive_users(
     exempt_admin: bool,
     exempt_pending: bool,
     all_users=None,
+    primary_admin_id: Optional[str] = None,
 ) -> int:
     """Count users that would be deleted for inactivity.
 
@@ -3431,20 +4227,23 @@ async def count_inactive_users(
     count = 0
 
     try:
+        if primary_admin_id is None:
+            primary_admin_id = await get_first_user_id()
         if all_users is not None:
             for user in all_users:
-                if _is_inactive_user(user, cutoff_time, exempt_admin, exempt_pending):
+                if _is_inactive_user(
+                    user,
+                    cutoff_time,
+                    exempt_admin,
+                    exempt_pending,
+                    primary_admin_id=primary_admin_id,
+                ):
                     count += 1
             return count
 
-        # No pre-fetched list: SQL COUNT instead of materializing every user
-        # row (this path runs on event-triggered rechecks in server contexts).
-        # NULL roles must stay counted, matching the Python filter above.
-        conditions = [User.last_active_at < cutoff_time]
-        if exempt_admin:
-            conditions.append(or_(User.role != "admin", User.role == None))
-        if exempt_pending:
-            conditions.append(or_(User.role != "pending", User.role == None))
+        conditions = _inactive_user_sql_conditions(
+            cutoff_time, exempt_admin, exempt_pending, primary_admin_id=primary_admin_id
+        )
         async with get_async_db_context() as db:
             result = await db.execute(
                 select(func.count(User.id)).where(and_(*conditions))
@@ -3461,6 +4260,7 @@ async def count_old_chats(
     exempt_archived: bool,
     exempt_in_folders: bool,
     exempt_pinned: bool = False,
+    timer_parent_ids: Optional[Set[str]] = None,
 ) -> int:
     """Count chats that would be deleted by age.
 
@@ -3474,8 +4274,9 @@ async def count_old_chats(
 
     try:
         async with get_async_db_context() as db:
-            # Build filter conditions
-            conditions = [_old_chat_filter(cutoff_time)]
+            if timer_parent_ids is None:
+                timer_parent_ids = await _get_timer_parent_chat_ids(db)
+            conditions = [_old_chat_filter(cutoff_time, timer_parent_ids)]
 
             if exempt_archived:
                 conditions.append(or_(Chat.archived == False, Chat.archived == None))
@@ -3499,35 +4300,143 @@ async def count_old_chats(
         return 0
 
 
-async def delete_chat_with_orphan_tags(chat_id: str, db: AsyncSession) -> bool:
-    """Delete a chat plus the tags no other chat of its owner uses, as Open WebUI's chat delete does."""
-    result = await db.execute(select(Chat.user_id, Chat.meta).where(Chat.id == chat_id))
-    chat = result.first()
-    # delete_chat_by_id swallows exceptions and returns False
-    if chat is None or not await Chats.delete_chat_by_id(chat_id, db=db):
-        return False
-    # Open WebUI 0.13.5+ removes unused tags inside delete_chat_by_id
-    if hasattr(Chats, "delete_orphan_tags_for_user"):
-        tag_ids = (chat.meta or {}).get("tags", [])
-        await Chats.delete_orphan_tags_for_user(tag_ids, chat.user_id, db=db)
-    return True
+async def _get_timer_parent_chat_ids(db: AsyncSession) -> Optional[Set[str]]:
+    """Pre-fetch parent_chat_ids of pending timers; returns None on error so callers fall back safely."""
+    parent_ids: Set[str] = set()
+    try:
+        result = await db.execute(select(Chat.meta).where(Chat.timer_at.isnot(None)))
+        for (meta,) in result.fetchall():
+            if isinstance(meta, dict) and meta.get("parent_chat_id"):
+                parent_ids.add(str(meta["parent_chat_id"]))
+        return parent_ids
+    except Exception as e:
+        log.warning(f"Error loading timer parent chats, falling back to SQL subquery: {e}")
+        return None
 
 
-def _old_chat_filter(cutoff_time: int):
+async def _delete_chats_batch(db: AsyncSession, chat_ids: list[str]) -> int:
+    """Delete a batch of chats and their dependent rows in one transaction, with per-chat fallback."""
+    if not chat_ids:
+        return 0
+    try:
+        id_subquery = select(Chat.id).where(Chat.id.in_(chat_ids))
+        if AutomationRun is not None:
+            try:
+                async with db.begin_nested():
+                    await db.execute(
+                        update(AutomationRun)
+                        .where(AutomationRun.chat_id.in_(chat_ids))
+                        .values(chat_id=None)
+                    )
+            except _TABLE_MISSING_ERRORS as e:
+                if not _is_table_missing_error(e):
+                    raise
+        recipients = None
+        if delete_resource_comments is not None:
+            try:
+                async with db.begin_nested():
+                    recipients = await delete_resource_comments("chat", id_subquery, db=db)
+            except _TABLE_MISSING_ERRORS as e:
+                if not _is_table_missing_error(e):
+                    raise
+        await db.execute(delete(ChatMessage).where(ChatMessage.chat_id.in_(chat_ids)))
+        if delete_resource_tags is not None:
+            await delete_resource_tags("chat", id_subquery, db)
+        if ChatViewState is not None:
+            try:
+                async with db.begin_nested():
+                    await db.execute(
+                        delete(ChatViewState).where(ChatViewState.chat_id.in_(chat_ids))
+                    )
+            except _TABLE_MISSING_ERRORS as e:
+                if not _is_table_missing_error(e):
+                    raise
+        await db.execute(delete(ChatFile).where(ChatFile.chat_id.in_(chat_ids)))
+        if SharedChat is not None:
+            try:
+                async with db.begin_nested():
+                    await db.execute(
+                        delete(SharedChat).where(SharedChat.chat_id.in_(chat_ids))
+                    )
+            except _TABLE_MISSING_ERRORS as e:
+                if not _is_table_missing_error(e):
+                    raise
+        result = await db.execute(delete(Chat).where(Chat.id.in_(chat_ids)))
+        await db.commit()
+        if recipients and emit_changes is not None:
+            try:
+                await emit_changes(recipients)
+            except Exception as e:
+                log.debug(f"Error emitting comment change notifications: {e}")
+        return result.rowcount or 0
+    except PruneCancelled:
+        await db.rollback()
+        raise
+    except Exception as e:
+        await db.rollback()
+        if len(chat_ids) == 1:
+            log.error(f"Error deleting chat {chat_ids[0]}: {e}")
+            return 0
+        log.warning(f"Batch chat delete failed, falling back per chat: {e}")
+        deleted = 0
+        for cid in chat_ids:
+            _raise_if_cancelled()
+            deleted += await _delete_chats_batch(db, [cid])
+        return deleted
+
+
+async def _stream_old_chat_ids(
+    db: AsyncSession, filter_clause: Any, batch_size: int = 5000
+):
+    """Keyset-paginate old chats on (Chat.updated_at, Chat.id) to range-scan the updated_at index."""
+    base_stmt = (
+        select(Chat.updated_at, Chat.id)
+        .where(Chat.updated_at.isnot(None), filter_clause)
+        .order_by(Chat.updated_at, Chat.id)
+    )
+    last_ts = None
+    last_id = None
+    while True:
+        stmt = base_stmt
+        if last_ts is not None:
+            stmt = stmt.where(
+                or_(
+                    Chat.updated_at > last_ts,
+                    and_(Chat.updated_at == last_ts, Chat.id > last_id),
+                )
+            )
+        batch = (await db.execute(stmt.limit(batch_size))).fetchall()
+        if not batch:
+            break
+        await _scan_pace(len(batch))
+        for ts, cid in batch:
+            yield cid
+        last_ts, last_id = batch[-1]
+        if len(batch) < batch_size:
+            break
+
+
+def _old_chat_filter(cutoff_time: int, timer_parent_ids: Optional[Set[str]] = None):
     """Chats idle since cutoff_time, except pending timers and their chats."""
-    timer_chat = aliased(Chat)
-    return and_(
+    conditions = [
         Chat.updated_at < cutoff_time,
         or_(Chat.last_read_at == None, Chat.last_read_at < cutoff_time),
         Chat.timer_at == None,
-        ~select(timer_chat.id)
-        .where(
-            timer_chat.timer_at != None,
-            timer_chat.user_id == Chat.user_id,
-            timer_chat.meta["parent_chat_id"].as_string() == Chat.id,
+    ]
+    if timer_parent_ids is None or len(timer_parent_ids) > 400:
+        timer_chat = aliased(Chat)
+        conditions.append(
+            ~select(timer_chat.id)
+            .where(
+                timer_chat.timer_at != None,
+                timer_chat.user_id == Chat.user_id,
+                timer_chat.meta["parent_chat_id"].as_string() == Chat.id,
+            )
+            .exists()
         )
-        .exists(),
-    )
+    elif timer_parent_ids:
+        conditions.append(Chat.id.notin_(list(timer_parent_ids)))
+    return and_(*conditions)
 
 
 def _knowledge_age_column(age_field: str):
@@ -3535,11 +4444,15 @@ def _knowledge_age_column(age_field: str):
     return Knowledge.updated_at if age_field == "updated_at" else Knowledge.created_at
 
 
-def _not_deleted_by_age_rules(table, form_data: PruneDataForm):
+def _not_deleted_by_age_rules(
+    table, form_data: PruneDataForm, timer_parent_ids: Optional[Set[str]] = None
+):
     """Filter for rows the age rules leave to the orphan sweep."""
     kb_days = form_data.delete_knowledge_bases_older_than_days or 0
     if table is Chat and form_data.days is not None:
-        conditions = [_old_chat_filter(int(time.time()) - form_data.days * 86400)]
+        conditions = [
+            _old_chat_filter(int(time.time()) - form_data.days * 86400, timer_parent_ids)
+        ]
         if form_data.exempt_archived_chats:
             conditions.append(or_(Chat.archived == False, Chat.archived == None))
         if form_data.exempt_pinned_chats and hasattr(Chat, "pinned"):
@@ -3600,6 +4513,9 @@ async def _dereference_knowledge_from_models() -> int:
     updated = 0
     try:
         async with get_async_db() as db:
+            existing_kb_ids = {
+                str(kb_id) async for (kb_id,) in stream_rows(db, Knowledge.id)
+            }
             async for mid, meta in stream_rows(db, Model.id, Model.meta):
                 if not isinstance(meta, dict):
                     continue
@@ -3609,12 +4525,7 @@ async def _dereference_knowledge_from_models() -> int:
                 referenced_kb_ids = {
                     kb_id for kb_id in map(_knowledge_base_ref_id, kb_list) if kb_id
                 }
-                if not referenced_kb_ids:
-                    continue
-                result = await db.execute(
-                    select(Knowledge.id).where(Knowledge.id.in_(referenced_kb_ids))
-                )
-                missing_kb_ids = referenced_kb_ids - {str(row[0]) for row in result}
+                missing_kb_ids = referenced_kb_ids - existing_kb_ids
                 if not missing_kb_ids:
                     continue
                 # Reread right before writing so an edit made during the run is kept
@@ -3703,15 +4614,61 @@ async def delete_old_knowledge_bases(
     return deleted
 
 
-async def count_orphaned_records(
-    form_data: PruneDataForm, active_file_ids: Set[str], active_user_ids: Set[str]
-) -> dict:
-    """Count orphaned database records that would be deleted.
+async def _distinct_orphan_user_ids(
+    db: AsyncSession, user_id_col, active_user_ids: Set[str]
+) -> Tuple[list[str], bool]:
+    """Return (orphan_non_null_user_ids, has_null_owner) via DISTINCT user_id index scan."""
+    result = await db.execute(select(user_id_col).distinct())
+    orphan_uids = []
+    has_null = False
+    for (uid,) in result.fetchall():
+        if uid is None:
+            has_null = True
+        elif str(uid) not in active_user_ids:
+            orphan_uids.append(str(uid))
+    return orphan_uids, has_null
 
-    Uses SQL COUNT queries instead of loading full ORM objects,
-    avoiding the expensive deserialization of large JSONB columns
-    (chat history, tool specs, function content, etc.).
-    """
+
+async def _stream_orphan_rows_by_owner(
+    db: AsyncSession,
+    table_cls,
+    user_id_col,
+    active_user_ids: Set[str],
+    extra_cols=(),
+    extra_filter=None,
+):
+    """Stream only rows whose user_id is NULL or not in active_user_ids, using user_id index."""
+    orphan_uids, has_null = await _distinct_orphan_user_ids(
+        db, user_id_col, active_user_ids
+    )
+    if not orphan_uids and not has_null:
+        return
+    cols = (table_cls.id, user_id_col, *extra_cols)
+    if has_null:
+        f = user_id_col.is_(None)
+        if extra_filter is not None:
+            f = and_(f, extra_filter)
+        async for row in stream_rows(db, *cols, filter_clause=f):
+            yield row
+    for i in range(0, len(orphan_uids), 500):
+        chunk = orphan_uids[i : i + 500]
+        f = user_id_col.in_(chunk)
+        if extra_filter is not None:
+            f = and_(f, extra_filter)
+        async for row in stream_rows(db, *cols, filter_clause=f):
+            yield row
+
+
+async def count_orphaned_records(
+    form_data: PruneDataForm,
+    active_file_ids: Set[str],
+    active_user_ids: Set[str],
+    *,
+    file_meta: Optional[dict] = None,
+    shared_by_type: Optional[dict] = None,
+    timer_parent_ids: Optional[Set[str]] = None,
+) -> dict:
+    """Count orphaned database records that would be deleted."""
     counts = {
         "chats": 0,
         "files": 0,
@@ -3733,24 +4690,30 @@ async def count_orphaned_records(
 
     try:
         async with get_async_db_context() as db:
-            # Reference-only and grace-aware, byte-for-byte matching the execute
-            # sweep (owner ignored: a departed uploader's still-referenced file
-            # is kept). Streamed + filtered in Python to avoid SQL IN() blowing
-            # past SQLite's ~999-parameter limit on large instances.
-            _prog_stage("Counting orphaned files", await _count_rows(db, File))
-            orphaned_file_count = 0
-            grace_cutoff = int(time.time()) - max(
-                0, int(getattr(form_data, "orphan_file_grace_hours", 0) or 0)
-            ) * 3600
-            async for fid, _uid, created_at in stream_rows(
-                db, File.id, File.user_id, File.created_at
-            ):
-                _prog_tick()
-                if created_at is not None and created_at > grace_cutoff:
-                    continue  # freshly uploaded; may not be referenced yet
-                if str(fid) not in active_file_ids:
-                    orphaned_file_count += 1
-            counts["files"] = orphaned_file_count
+            # Reference-only and grace-aware, byte-for-byte matching the execute sweep
+            _prog_stage("Counting orphaned files")
+            if file_meta is not None:
+                counts["files"] = len(
+                    file_meta["all_ids"]
+                    - file_meta["grace_protected_ids"]
+                    - active_file_ids
+                )
+            else:
+                orphaned_file_count = 0
+                grace_cutoff = int(time.time()) - max(
+                    0, int(getattr(form_data, "orphan_file_grace_hours", 0) or 0)
+                ) * 3600
+                async for (fid,) in stream_rows(
+                    db,
+                    File.id,
+                    filter_clause=or_(
+                        File.created_at.is_(None), File.created_at <= grace_cutoff
+                    ),
+                ):
+                    _prog_tick()
+                    if str(fid) not in active_file_ids:
+                        orphaned_file_count += 1
+                counts["files"] = orphaned_file_count
 
             # Count other orphaned records by user ownership
             _table_flag_map = [
@@ -3775,8 +4738,13 @@ async def count_orphaned_records(
                 ("folders", Folder, Folder.user_id, form_data.delete_orphaned_folders),
             ]
 
-            # Shared exemptions: an orphaned resource a LIVING principal can
-            # still reach is kept, so it must not be counted either.
+            if shared_by_type is None:
+                shared_by_type = await get_all_shared_resource_ids(
+                    _needed_shared_resource_types(form_data),
+                    active_user_ids,
+                    expand_folders=False,
+                )
+
             _shared_exempt = {}
             for cnt_key, rtype, enabled_flag, exempt_flag in (
                 (
@@ -3811,70 +4779,70 @@ async def count_orphaned_records(
                 ),
             ):
                 if enabled_flag and exempt_flag:
-                    _shared_exempt[cnt_key] = await get_shared_resource_ids(
-                        rtype, active_user_ids
-                    )
+                    _shared_exempt[cnt_key] = shared_by_type.get(rtype, set())
             preserved_folder_ids = set()
             if form_data.delete_orphaned_notes or form_data.delete_orphaned_folders:
                 preserved_folder_ids = await get_preserved_folder_ids(
-                    form_data, active_user_ids
+                    form_data,
+                    active_user_ids,
+                    shared_folders=shared_by_type.get("folder"),
                 )
             if form_data.delete_orphaned_notes:
                 _shared_exempt["notes"] = await get_preserved_note_ids(
-                    form_data, active_user_ids, preserved_folder_ids
+                    form_data,
+                    active_user_ids,
+                    preserved_folder_ids,
+                    shared_notes=shared_by_type.get("note"),
                 )
             if form_data.delete_orphaned_folders:
                 _shared_exempt["folders"] = preserved_folder_ids
 
+            if form_data.delete_orphaned_chats and form_data.days is not None and timer_parent_ids is None:
+                timer_parent_ids = await _get_timer_parent_chat_ids(db)
+
             orphan_folder_ids = set()
             for key, table_cls, user_id_col, enabled in _table_flag_map:
-                if enabled:
-                    # Stream and filter in Python, matching execution exactly:
-                    # SQL IN() binds one parameter per user (breaks past
-                    # SQLite's limit on large instances) and SQL NOT IN never
-                    # counts NULL owners while execution deletes them.
-                    not_aged_out = _not_deleted_by_age_rules(table_cls, form_data)
-                    _prog_stage(
-                        f"Counting orphaned {key.replace('_', ' ')}",
-                        await _count_rows(db, table_cls, not_aged_out),
-                    )
-                    exempt_ids = _shared_exempt.get(key, set())
-                    n = 0
-                    async for _rid, row_uid in stream_rows(
-                        db, table_cls.id, user_id_col, filter_clause=not_aged_out
-                    ):
-                        _prog_tick()
-                        if (
-                            str(row_uid) not in active_user_ids
-                            and str(_rid) not in exempt_ids
-                        ):
-                            n += 1
-                            if key == "folders":
-                                orphan_folder_ids.add(str(_rid))
-                    counts[key] = n
+                if not enabled:
+                    continue
+                _prog_stage(f"Counting orphaned {key.replace('_', ' ')}")
+                not_aged_out = _not_deleted_by_age_rules(
+                    table_cls, form_data, timer_parent_ids=timer_parent_ids
+                )
+                exempt_ids = _shared_exempt.get(key, set())
+                n = 0
+                async for _rid, _row_uid in _stream_orphan_rows_by_owner(
+                    db,
+                    table_cls,
+                    user_id_col,
+                    active_user_ids,
+                    extra_filter=not_aged_out,
+                ):
+                    _prog_tick()
+                    if str(_rid) not in exempt_ids:
+                        n += 1
+                        if key == "folders":
+                            orphan_folder_ids.add(str(_rid))
+                counts[key] = n
 
             # Execute deletes the memories filed in these folders with them
             if orphan_folder_ids and hasattr(Memories, "delete_memories_by_folder_ids"):
-                _prog_stage(
-                    "Counting memories in deleted folders",
-                    await _count_rows(
-                        db, Memory, filter_clause=Memory.folder_id.isnot(None)
-                    ),
-                )
-                async for _mid, mem_uid, folder_id in stream_rows(
-                    db,
-                    Memory.id,
-                    Memory.user_id,
-                    Memory.folder_id,
-                    filter_clause=Memory.folder_id.isnot(None),
-                ):
-                    _prog_tick()
-                    counted_as_orphaned = (
-                        form_data.delete_orphaned_memories
-                        and str(mem_uid) not in active_user_ids
-                    )
-                    if str(folder_id) in orphan_folder_ids and not counted_as_orphaned:
-                        counts["folder_memories"] += 1
+                _prog_stage("Counting memories in deleted folders")
+                orphan_folder_list = list(orphan_folder_ids)
+                for i in range(0, len(orphan_folder_list), 500):
+                    chunk = orphan_folder_list[i : i + 500]
+                    async for _mid, mem_uid in stream_rows(
+                        db,
+                        Memory.id,
+                        Memory.user_id,
+                        filter_clause=Memory.folder_id.in_(chunk),
+                    ):
+                        _prog_tick()
+                        counted_as_orphaned = (
+                            form_data.delete_orphaned_memories
+                            and str(mem_uid) not in active_user_ids
+                        )
+                        if not counted_as_orphaned:
+                            counts["folder_memories"] += 1
 
             # Count orphaned chat_messages (chat_id references a chat that no longer exists)
             if form_data.delete_orphaned_chat_messages:
@@ -3882,7 +4850,9 @@ async def count_orphaned_records(
                 try:
                     result = await db.execute(
                         select(func.count(ChatMessage.id)).where(
-                            not_(ChatMessage.chat_id.in_(select(Chat.id)))
+                            ~select(Chat.id)
+                            .where(Chat.id == ChatMessage.chat_id)
+                            .exists()
                         )
                     )
                     counts["chat_messages"] = result.scalar_one_or_none() or 0
@@ -3898,9 +4868,6 @@ async def count_orphaned_records(
                 try:
                     orphaned_auto_count = 0
                     orphaned_auto_ids = set()
-                    # Also build the full set of automation IDs during this
-                    # scan to reuse for orphaned-run counting below, avoiding
-                    # a redundant second table scan.
                     all_auto_ids = set()
                     async for auto_id, auto_uid in stream_rows(
                         db, Automation.id, Automation.user_id
@@ -3918,12 +4885,6 @@ async def count_orphaned_records(
                     else:
                         raise
 
-                # Count orphaned automation_runs: runs whose parent automation
-                # no longer exists OR whose parent will be deleted as orphaned.
-                # This ensures preview totals match what execution will delete.
-                #
-                # We stream run IDs and check set membership in Python to
-                # avoid SQLite's ~999 parameter limit on large instances.
                 if AutomationRun is not None:
                     try:
                         orphaned_run_count = 0
@@ -3943,10 +4904,7 @@ async def count_orphaned_records(
                         else:
                             raise
 
-            # Count orphaned channels and channel messages together. Messages
-            # inside channels that will themselves be deleted as orphaned are
-            # included, so preview totals match what execution deletes (the
-            # automation counter got the same treatment).
+            # Count orphaned channels and channel messages together.
             if (
                 form_data.delete_orphaned_channels
                 or form_data.delete_orphaned_channel_messages
@@ -3964,6 +4922,26 @@ async def count_orphaned_records(
                     if form_data.delete_orphaned_channels:
                         counts["channels"] = len(orphan_channel_ids)
 
+                    # Exclude messages already counted by age-based channel message pruning
+                    msg_filter = Message.channel_id.isnot(None)
+                    if form_data.channel_message_max_age_days is not None:
+                        cutoff_ns = (
+                            int(time.time())
+                            - form_data.channel_message_max_age_days * 86400
+                        ) * 1_000_000_000
+                        msg_filter = and_(
+                            msg_filter,
+                            not_(
+                                func.coalesce(
+                                    _old_channel_message_filter(
+                                        cutoff_ns,
+                                        form_data.exempt_pinned_channel_messages,
+                                    ),
+                                    False,
+                                )
+                            ),
+                        )
+
                     reply_columns = (
                         [_orphaned_reply_filter()]
                         if form_data.delete_orphaned_channel_messages
@@ -3971,10 +4949,12 @@ async def count_orphaned_records(
                     )
                     n = 0
                     async for _mid, m_ch_id, *orphaned in stream_rows(
-                        db, Message.id, Message.channel_id, *reply_columns
+                        db,
+                        Message.id,
+                        Message.channel_id,
+                        *reply_columns,
+                        filter_clause=msg_filter,
                     ):
-                        if m_ch_id is None:
-                            continue
                         if form_data.delete_orphaned_channel_messages and (
                             m_ch_id not in all_channel_ids or any(orphaned)
                         ):
@@ -3998,38 +4978,33 @@ async def count_orphaned_records(
 
 
 async def delete_orphaned_chat_messages() -> int:
-    """Delete chat_message rows whose parent chat no longer exists.
-
-    Returns the number of rows deleted.
-    """
+    """Delete chat_message rows whose parent chat no longer exists (bounded streaming batches)."""
     try:
         async with get_async_db_context() as db:
-            # Collect orphaned IDs first
-            orphaned_ids = []
-            result = await db.execute(
-                select(ChatMessage.id).where(
-                    not_(ChatMessage.chat_id.in_(select(Chat.id)))
-                )
-            )
-            orphaned_ids = [row[0] for row in result.fetchall()]
-
-            if not orphaned_ids:
-                return 0
-
-            # Delete in batches to avoid SQLite variable limits
+            orphan_filter = ~select(Chat.id).where(Chat.id == ChatMessage.chat_id).exists()
             deleted = 0
-            batch_size = 500
-            _prog_tick(0, len(orphaned_ids))
-            for i in range(0, len(orphaned_ids), batch_size):
-                batch = orphaned_ids[i : i + batch_size]
+            batch: list = []
+            async for (cm_id,) in stream_rows(
+                db, ChatMessage.id, filter_clause=orphan_filter, batch_size=500
+            ):
+                batch.append(cm_id)
+                if len(batch) >= 500:
+                    result = await db.execute(
+                        delete(ChatMessage).where(ChatMessage.id.in_(batch))
+                    )
+                    deleted += result.rowcount or 0
+                    _prog_tick(len(batch))
+                    await db.commit()
+                    await _pace(len(batch))
+                    batch.clear()
+            if batch:
                 result = await db.execute(
                     delete(ChatMessage).where(ChatMessage.id.in_(batch))
                 )
-                deleted += result.rowcount
+                deleted += result.rowcount or 0
                 _prog_tick(len(batch))
                 await db.commit()
                 await _pace(len(batch))
-            await db.commit()
 
             if deleted > 0:
                 log.info(f"Deleted {deleted} orphaned chat_message rows")
@@ -4039,7 +5014,9 @@ async def delete_orphaned_chat_messages() -> int:
         return 0
 
 
-async def _delete_channel_messages_by_ids(db, message_ids: list) -> int:
+async def _delete_channel_messages_by_ids(
+    db, message_ids: list, *, tick_progress: bool = True
+) -> int:
     """Delete channel `message` rows plus their reactions and channel_file links.
 
     SQLite-safe (does not rely on FK CASCADE). The attached files themselves are
@@ -4062,7 +5039,8 @@ async def _delete_channel_messages_by_ids(db, message_ids: list) -> int:
             )
         result = await db.execute(delete(Message).where(Message.id.in_(batch)))
         deleted += result.rowcount or 0
-        _prog_tick(len(batch))
+        if tick_progress:
+            _prog_tick(len(batch))
         await db.commit()
         await _pace(len(batch))
     return deleted
@@ -4130,17 +5108,18 @@ async def delete_old_channel_messages(
     cutoff_ns = (int(time.time()) - max_age_days * 86400) * 1_000_000_000
     try:
         async with get_async_db_context() as db:
-            result = await db.execute(
-                select(Message.id).where(
-                    _old_channel_message_filter(cutoff_ns, exempt_pinned)
-                )
-            )
-            ids = [row[0] for row in result.fetchall()]
-            if not ids:
-                return 0
-            _prog_tick(0, len(ids))
-            deleted = await _delete_channel_messages_by_ids(db, ids)
-            await db.commit()
+            old_filter = _old_channel_message_filter(cutoff_ns, exempt_pinned)
+            deleted = 0
+            batch: list = []
+            async for (msg_id,) in stream_rows(
+                db, Message.id, filter_clause=old_filter, batch_size=500
+            ):
+                batch.append(msg_id)
+                if len(batch) >= 500:
+                    deleted += await _delete_channel_messages_by_ids(db, batch)
+                    batch.clear()
+            if batch:
+                deleted += await _delete_channel_messages_by_ids(db, batch)
             if deleted > 0:
                 log.info(
                     f"Deleted {deleted} channel messages older than {max_age_days} days or in an old thread"
@@ -4173,7 +5152,7 @@ def _orphaned_channel_message_filter():
     return and_(
         Message.channel_id.isnot(None),
         or_(
-            not_(Message.channel_id.in_(select(Channel.id))),
+            ~select(Channel.id).where(Channel.id == Message.channel_id).exists(),
             _orphaned_reply_filter(),
         ),
     )
@@ -4185,15 +5164,18 @@ async def delete_orphaned_channel_messages() -> int:
         return 0
     try:
         async with get_async_db_context() as db:
-            result = await db.execute(
-                select(Message.id).where(_orphaned_channel_message_filter())
-            )
-            ids = [row[0] for row in result.fetchall()]
-            if not ids:
-                return 0
-            _prog_tick(0, len(ids))
-            deleted = await _delete_channel_messages_by_ids(db, ids)
-            await db.commit()
+            orphan_filter = _orphaned_channel_message_filter()
+            deleted = 0
+            batch: list = []
+            async for (msg_id,) in stream_rows(
+                db, Message.id, filter_clause=orphan_filter, batch_size=500
+            ):
+                batch.append(msg_id)
+                if len(batch) >= 500:
+                    deleted += await _delete_channel_messages_by_ids(db, batch)
+                    batch.clear()
+            if batch:
+                deleted += await _delete_channel_messages_by_ids(db, batch)
             if deleted > 0:
                 log.info(f"Deleted {deleted} orphaned channel messages")
             return deleted
@@ -4210,35 +5192,41 @@ async def delete_orphaned_channel_messages() -> int:
 async def delete_orphaned_channels(active_user_ids: Set[str]) -> int:
     """Delete channels owned by deleted users, plus their messages, reactions,
     members, file links, webhooks and access grants. Attached files are cleaned
-    by the later orphaned-file pass. Returns the number of channels deleted.
-
-    Everything runs on a single session and commits once: the OWUI manager method
-    is avoided because it opens a second connection (session sharing may be off),
-    which deadlocks SQLite's single writer mid-transaction.
-    """
+    by the later orphaned-file pass. Returns the number of channels deleted."""
     if Channel is None or not active_user_ids:
         return 0
     try:
         async with get_async_db_context() as db:
             orphan_ids = []
             owner_checks = {}
-            async for cid, uid in stream_rows(db, Channel.id, Channel.user_id):
-                if await _owner_is_gone(uid, active_user_ids, owner_checks):
+            async for cid, uid in _stream_orphan_rows_by_owner(
+                db, Channel, Channel.user_id, active_user_ids
+            ):
+                if await _owner_is_gone(uid, active_user_ids, owner_checks, db=db):
                     orphan_ids.append(cid)
             if not orphan_ids:
                 return 0
 
+            _prog_tick(0, len(orphan_ids))
             deleted_channels = 0
             batch_size = 200
             for i in range(0, len(orphan_ids), batch_size):
                 batch = orphan_ids[i : i + batch_size]
 
-                msg_result = await db.execute(
-                    select(Message.id).where(Message.channel_id.in_(batch))
-                )
-                await _delete_channel_messages_by_ids(
-                    db, [row[0] for row in msg_result.fetchall()]
-                )
+                msg_batch: list = []
+                async for (msg_id,) in stream_rows(
+                    db, Message.id, filter_clause=Message.channel_id.in_(batch), batch_size=500
+                ):
+                    msg_batch.append(msg_id)
+                    if len(msg_batch) >= 500:
+                        await _delete_channel_messages_by_ids(
+                            db, msg_batch, tick_progress=False
+                        )
+                        msg_batch.clear()
+                if msg_batch:
+                    await _delete_channel_messages_by_ids(
+                        db, msg_batch, tick_progress=False
+                    )
 
                 if ChannelFile is not None:
                     await db.execute(
@@ -4270,10 +5258,10 @@ async def delete_orphaned_channels(active_user_ids: Set[str]) -> int:
 
                 result = await db.execute(delete(Channel).where(Channel.id.in_(batch)))
                 deleted_channels += result.rowcount or 0
+                _prog_tick(len(batch))
                 await db.commit()
                 await _pace(len(batch))
 
-            await db.commit()
             if deleted_channels > 0:
                 log.info(f"Deleted {deleted_channels} orphaned channels")
             return deleted_channels
@@ -4291,22 +5279,30 @@ def _epoch_or_none(moment: Optional[datetime]) -> Optional[float]:
     return moment.timestamp() if moment is not None else None
 
 
-def _within_grace(modified_at: Optional[float], grace_hours: int) -> bool:
+def _within_grace(
+    modified_at: Optional[float],
+    grace_hours: int,
+    grace_cutoff: Optional[float] = None,
+) -> bool:
     """Young or undated objects may be uploads still missing their file row."""
-    return grace_hours > 0 and (
-        modified_at is None or modified_at > time.time() - grace_hours * 3600
-    )
+    if grace_hours <= 0:
+        return False
+    if modified_at is None:
+        return True
+    cutoff = grace_cutoff if grace_cutoff is not None else time.time() - grace_hours * 3600
+    return modified_at > cutoff
 
 
-def iter_storage_objects() -> Iterator[Tuple[str, str, Optional[int], Optional[float]]]:
+def iter_storage_objects(
+    skip_names: Optional[Set[str]] = None,
+) -> Iterator[Tuple[str, str, Optional[int], Optional[float]]]:
     """
     Yield (ref, display_name, size_bytes, modified_at) for every object in the configured
     storage backend. `ref` matches the format stored in File.path and is safe
     to pass to Storage.delete_file().
 
-    size_bytes is best-effort — may be None for remote backends where listing
-    pages don't include a byte count (or it's expensive to fetch per-object).
-    modified_at is the last write as epoch seconds, None when unknown.
+    When `skip_names` is provided on local storage, matching entries are skipped
+    before calling stat() (eliminating stat syscalls on 99%+ of active files).
     """
     provider = (STORAGE_PROVIDER or "local").lower()
 
@@ -4316,15 +5312,21 @@ def iter_storage_objects() -> Iterator[Tuple[str, str, Optional[int], Optional[f
         )
         if not upload_dir.exists():
             return
-        for p in upload_dir.iterdir():
-            if not p.is_file():
-                continue
-            try:
-                stat = p.stat()
-                size, modified_at = stat.st_size, stat.st_mtime
-            except OSError:
-                size = modified_at = None
-            yield (str(p), p.name, size, modified_at)
+        with os.scandir(upload_dir) as entries:
+            for entry in entries:
+                if skip_names is not None and entry.name in skip_names:
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=True):
+                        continue
+                except OSError:
+                    continue
+                try:
+                    stat = entry.stat(follow_symlinks=True)
+                    size, modified_at = stat.st_size, stat.st_mtime
+                except OSError:
+                    size = modified_at = None
+                yield (entry.path, entry.name, size, modified_at)
         return
 
     if provider == "s3":
@@ -4404,19 +5406,23 @@ async def _get_active_file_paths() -> Set[str]:
         return active_paths
 
 
-async def count_orphaned_uploads(grace_hours: int) -> int:
+async def count_orphaned_uploads(
+    grace_hours: int, active_paths: Optional[Set[str]] = None
+) -> int:
     """Count orphaned objects in the configured storage backend (local/S3/GCS/Azure)."""
-    active_paths = await _get_active_file_paths()
+    if active_paths is None:
+        active_paths = await _get_active_file_paths()
 
     provider = (STORAGE_PROVIDER or "local").lower()
+    grace_cutoff = time.time() - grace_hours * 3600
 
     def _count() -> int:
         n = 0
-        for ref, name, _size, modified_at in iter_storage_objects():
+        for ref, name, _size, modified_at in iter_storage_objects(skip_names=active_paths):
             _prog_tick()
             if ref in active_paths or name in active_paths:
                 continue
-            if _within_grace(modified_at, grace_hours):
+            if _within_grace(modified_at, grace_hours, grace_cutoff):
                 continue
             # GCS/Azure delete_file cannot round-trip nested blob names and
             # could target the wrong key; skip them (foreign objects anyway)
@@ -4450,9 +5456,13 @@ def count_audio_cache_files(max_age_days: Optional[int]) -> int:
             continue
 
         try:
-            for file_path in audio_dir.iterdir():
-                if file_path.is_file() and file_path.stat().st_mtime < cutoff_time:
-                    count += 1
+            with os.scandir(audio_dir) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_file() and entry.stat().st_mtime < cutoff_time:
+                            count += 1
+                    except OSError:
+                        continue
         except Exception as e:
             log.debug(f"Error counting audio files in {audio_dir}: {e}")
 
@@ -4531,8 +5541,11 @@ async def get_preview_detail_page(
         cached = _detail_sets_get(run_id, category)
         if cached is not None:
             return cached
-        all_users = (await Users.get_users())["users"]
-        active_user_ids = _active_user_ids_excluding_inactive(all_users, form_data)
+        all_users = await get_user_activity_rows()
+        primary_admin_id = await get_first_user_id()
+        active_user_ids = _active_user_ids_excluding_inactive(
+            all_users, form_data, primary_admin_id=primary_admin_id
+        )
         exempt_ids = set()
         if shared_resource_type == "note":
             exempt_ids = await get_preserved_note_ids(
@@ -4559,6 +5572,12 @@ async def get_preview_detail_page(
         active_user_ids, exempt_ids = await liveness_sets(shared_resource_type, shared_exempt)
         resume_clause = model.id > resume_after if resume_after is not None else true()
         async with get_async_db_context() as db:
+            timer_parent_ids = (
+                await _get_timer_parent_chat_ids(db)
+                if model is Chat and form_data.days is not None
+                else None
+            )
+
             async def matching_rows():
                 columns = (model.id, owner_column)
                 if label_column is not None:
@@ -4567,7 +5586,10 @@ async def get_preview_detail_page(
                     db,
                     *columns,
                     filter_clause=and_(
-                        resume_clause, _not_deleted_by_age_rules(model, form_data)
+                        resume_clause,
+                        _not_deleted_by_age_rules(
+                            model, form_data, timer_parent_ids=timer_parent_ids
+                        ),
                     ),
                 ):
                     record_id, owner_id = row[:2]
@@ -4583,29 +5605,37 @@ async def get_preview_detail_page(
             return await collect(matching_rows())
 
     if category == "inactive_users":
-        cutoff_time = int(time.time()) - (form_data.delete_inactive_users_days or 0) * 86400
-        users = (await Users.get_users())["users"] if form_data.delete_inactive_users_days else []
-        matching_users = (
-            {
-                "id": str(user.id),
-                "label": getattr(user, "email", None) or getattr(user, "name", None) or str(user.id),
-                "role": getattr(user, "role", None) or "",
-            }
-            for user in users
-            if _is_inactive_user(
-                user,
+        if not form_data.delete_inactive_users_days:
+            items = []
+        else:
+            cutoff_time = int(time.time()) - form_data.delete_inactive_users_days * 86400
+            primary_admin_id = await get_first_user_id()
+            conditions = _inactive_user_sql_conditions(
                 cutoff_time,
                 form_data.exempt_admin_users,
                 form_data.exempt_pending_users,
+                primary_admin_id=primary_admin_id,
             )
-        )
-        items = list(matching_users)[start : start + page_size]
+            rows = await page_query(
+                select(User.id, User.email, User.name, User.role).where(and_(*conditions)),
+                User.id,
+            )
+            items = [
+                {
+                    "id": str(uid),
+                    "label": email or name or str(uid),
+                    "role": role or "",
+                }
+                for uid, email, name, role in rows
+            ]
     elif category == "old_chats":
         if form_data.days is None:
             items = []
         else:
             cutoff_time = int(time.time()) - form_data.days * 86400
-            conditions = [_old_chat_filter(cutoff_time)]
+            async with get_async_db_context() as db:
+                timer_parent_ids = await _get_timer_parent_chat_ids(db)
+            conditions = [_old_chat_filter(cutoff_time, timer_parent_ids)]
             if form_data.exempt_archived_chats:
                 conditions.append(or_(Chat.archived == False, Chat.archived == None))
             if form_data.exempt_pinned_chats and hasattr(Chat, "pinned"):
@@ -4658,7 +5688,7 @@ async def get_preview_detail_page(
     elif category == "orphaned_chat_messages":
         rows = await page_query(
             select(ChatMessage.id, ChatMessage.chat_id).where(
-                not_(ChatMessage.chat_id.in_(select(Chat.id)))
+                ~select(Chat.id).where(Chat.id == ChatMessage.chat_id).exists()
             ),
             ChatMessage.id,
         )
@@ -4683,9 +5713,10 @@ async def get_preview_detail_page(
         else:
             automation_sets = _detail_sets_get(run_id, category)
             if automation_sets is None:
-                all_users = (await Users.get_users())["users"]
+                all_users = await get_user_activity_rows()
+                primary_admin_id = await get_first_user_id()
                 active_user_ids = _active_user_ids_excluding_inactive(
-                    all_users, form_data
+                    all_users, form_data, primary_admin_id=primary_admin_id
                 )
                 all_automation_ids = set()
                 orphaned_automation_ids = set()
@@ -4731,9 +5762,10 @@ async def get_preview_detail_page(
         else:
             channel_sets = _detail_sets_get(run_id, category)
             if channel_sets is None:
-                all_users = (await Users.get_users())["users"]
+                all_users = await get_user_activity_rows()
+                primary_admin_id = await get_first_user_id()
                 active_user_ids = _active_user_ids_excluding_inactive(
-                    all_users, form_data
+                    all_users, form_data, primary_admin_id=primary_admin_id
                 )
                 all_channel_ids = set()
                 orphaned_channel_ids = set()
@@ -4759,7 +5791,26 @@ async def get_preview_detail_page(
                                 yield channel_id, {"id": str(channel_id), "owner": str(owner_id)}
 
                 else:
-                    resume_clause = Message.id > resume_after if resume_after is not None else None
+                    msg_filter = Message.channel_id.isnot(None)
+                    if resume_after is not None:
+                        msg_filter = and_(msg_filter, Message.id > resume_after)
+                    if form_data.channel_message_max_age_days is not None:
+                        cutoff_ns = (
+                            int(time.time())
+                            - form_data.channel_message_max_age_days * 86400
+                        ) * 1_000_000_000
+                        msg_filter = and_(
+                            msg_filter,
+                            not_(
+                                func.coalesce(
+                                    _old_channel_message_filter(
+                                        cutoff_ns,
+                                        form_data.exempt_pinned_channel_messages,
+                                    ),
+                                    False,
+                                )
+                            ),
+                        )
                     reply_columns = (
                         [_orphaned_reply_filter()]
                         if form_data.delete_orphaned_channel_messages
@@ -4772,10 +5823,8 @@ async def get_preview_detail_page(
                             Message.id,
                             Message.channel_id,
                             *reply_columns,
-                            filter_clause=resume_clause,
+                            filter_clause=msg_filter,
                         ):
-                            if channel_id is None:
-                                continue
                             if (
                                 form_data.delete_orphaned_channel_messages
                                 and (channel_id not in all_channel_ids or any(orphaned))
@@ -4796,10 +5845,11 @@ async def get_preview_detail_page(
         def scan_uploads():
             items = []
             index = 0
-            for ref, name, size, modified_at in iter_storage_objects():
+            grace_cutoff = time.time() - form_data.orphan_file_grace_hours * 3600
+            for ref, name, size, modified_at in iter_storage_objects(skip_names=active_paths):
                 if ref in active_paths or name in active_paths:
                     continue
-                if _within_grace(modified_at, form_data.orphan_file_grace_hours):
+                if _within_grace(modified_at, form_data.orphan_file_grace_hours, grace_cutoff):
                     continue
                 if provider in ("gcs", "azure") and "/" in name:
                     continue
@@ -4848,21 +5898,16 @@ async def get_preview_detail_page(
 
 
 async def get_active_file_ids(
-    active_user_ids=None, preserved_kb_ids=None
+    active_user_ids=None,
+    preserved_kb_ids=None,
+    *,
+    all_file_ids: Optional[Set[str]] = None,
 ) -> Tuple[Set[str], Set[str]]:
     """
     Get all file IDs that are actively referenced by knowledge bases, chats, folders, messages, and models.
 
     Uses lightweight SQL queries (streaming only IDs / small columns) to avoid
     loading full ORM objects with large JSONB payload into memory.
-
-    Args:
-        active_user_ids: Optional set of active user IDs to filter knowledge bases
-        preserved_kb_ids: When given, the exact KB set whose file references
-            count (overrides the ownership filter); pass get_preserved_kb_ids()
-            so exemptions and the off-flag protect KB contents consistently.
-
-    Returns the active file ids and the hash-based collections the records reference.
     """
     active_file_ids = set()
     hash_based_collections = set()
@@ -4872,19 +5917,15 @@ async def get_active_file_ids(
         active_user_ids = {str(uid) for uid in active_user_ids}
 
     try:
-        # Preload all valid file IDs to avoid N database queries during validation.
-        # Stream only IDs — never load full File ORM objects (which include large
-        # JSONB data/meta columns that cause OOM on large databases).
-        _prog_stage("Indexing file rows")
+        if all_file_ids is None:
+            _prog_stage("Indexing file rows")
 
-        async def _load_file_ids():
-            async with get_async_db() as db:
-                return {str(fid) async for (fid,) in stream_rows(db, File.id)}
+            async def _load_file_ids():
+                async with get_async_db() as db:
+                    return {str(fid) async for (fid,) in stream_rows(db, File.id)}
 
-        all_file_ids = await retry_on_db_lock(_load_file_ids)
+            all_file_ids = await retry_on_db_lock(_load_file_ids)
         log.debug(f"Preloaded {len(all_file_ids)} file IDs for validation")
-        # File ids not shaped like UUIDs (third-party inserts) get a substring
-        # match in the text scans below; the UUID regex alone would miss them
         odd_file_ids = tuple(
             fid for fid in all_file_ids if not UUID_PATTERN.match(fid)
         )
@@ -5018,37 +6059,62 @@ async def get_active_file_ids(
             else:
                 raise
 
+        remaining_ids = set(all_file_ids)
+        remaining_odd = set(odd_file_ids)
+
         # JSON columns are selected as raw text (CAST) and regex-scanned:
         # no json decode, no dict tree, no event-loop-starving recursion.
-        async def scan_text_refs(label, table, id_col, json_cols, batch_size=100):
+        async def scan_text_refs(
+            label: str,
+            table: Any,
+            id_col: Any,
+            json_cols: list,
+            batch_size: int = 200,
+            *,
+            extra_filter: Any = None,
+        ):
+            remaining_ids.difference_update(active_file_ids)
+            remaining_odd.difference_update(active_file_ids)
+
             async def _scan():
                 n = 0
+                non_null_filter = or_(*(c.isnot(None) for c in json_cols))
+                row_filter = (
+                    and_(non_null_filter, extra_filter)
+                    if extra_filter is not None
+                    else non_null_filter
+                )
                 async with get_async_db() as db:
                     total = await _count_rows(db, table)
                     _prog_stage(label, total)
-                    # Buffer the raw JSON texts and regex-scan them in a worker
-                    # thread. The match work is CPU-bound; doing it inline would
-                    # monopolize this worker's event loop and make the whole app
-                    # crawl while a preview or run scans a large database.
                     chunk = []
+                    chunk_bytes = 0
+                    max_chunk_bytes = 4 * 1024 * 1024
 
                     async def _flush():
+                        nonlocal chunk_bytes
                         if not chunk:
                             return
                         found, found_collections = await asyncio.to_thread(
                             _collect_file_ids_from_texts,
                             chunk,
-                            all_file_ids,
-                            odd_file_ids,
+                            remaining_ids,
+                            tuple(remaining_odd) if remaining_odd else (),
                         )
-                        active_file_ids.update(found)
+                        if found:
+                            active_file_ids.update(found)
+                            remaining_ids.difference_update(found)
+                            if remaining_odd:
+                                remaining_odd.difference_update(found)
                         hash_based_collections.update(found_collections)
                         chunk.clear()
+                        chunk_bytes = 0
 
                     async for row in stream_rows(
                         db,
                         id_col,
                         *[cast(c, Text) for c in json_cols],
+                        filter_clause=row_filter,
                         batch_size=batch_size,
                     ):
                         n += 1
@@ -5056,7 +6122,8 @@ async def get_active_file_ids(
                         for text_val in row[1:]:
                             if text_val:
                                 chunk.append(text_val)
-                        if len(chunk) >= batch_size:
+                                chunk_bytes += len(text_val)
+                        if chunk_bytes >= max_chunk_bytes or len(chunk) >= batch_size * 4:
                             await _flush()
                     await _flush()
                 return n
@@ -5071,42 +6138,35 @@ async def get_active_file_ids(
 
         # Always scan legacy chat.chat JSON as well — during upgrades from
         # pre-v0.6.41 databases, some file references may exist only in the
-        # JSON column while newer chats use chat_file.  Skipping this when
-        # chat_file is non-empty is unsafe for partially-migrated schemas.
-        # Each row's JSON can be megabytes, so keep the batch size small.
+        # JSON column while newer chats use chat_file.
         chat_count = await scan_text_refs(
             "Scanning chats for file references", Chat, Chat.id, [Chat.chat],
-            batch_size=50,
+            batch_size=200,
         )
         log.debug(f"Scanned {chat_count} chats (legacy JSON) for file references")
 
-        # Folders (Folder.items/data may not exist on older schemas)
+        # Folders (Folder.items/data)
         folder_cols = [c for c in (getattr(Folder, "items", None),
                                    getattr(Folder, "data", None)) if c is not None]
         if folder_cols:
             await scan_text_refs(
-                "Scanning folders", Folder, Folder.id, folder_cols
+                "Scanning folders", Folder, Folder.id, folder_cols,
             )
-        else:
-            log.debug("Folder.items/data attributes not present — skipping folder scan")
 
         # Standalone (channel) messages
         if hasattr(Message, "data"):
             await scan_text_refs(
-                "Scanning channel messages", Message, Message.id, [Message.data]
+                "Scanning channel messages", Message, Message.id, [Message.data],
+                batch_size=500,
             )
-        else:
-            log.debug("Message.data attribute not present — skipping message scan")
 
         # Models (params and meta fields)
         model_cols = [c for c in (getattr(Model, "params", None),
                                   getattr(Model, "meta", None)) if c is not None]
         if model_cols:
             await scan_text_refs(
-                "Scanning models", Model, Model.id, model_cols
+                "Scanning models", Model, Model.id, model_cols,
             )
-        else:
-            log.debug("Model.params/meta attributes not present — skipping model scan")
 
         # Older model versions can be restored, so their files stay in use
         if ModelHistory is not None:
@@ -5118,16 +6178,17 @@ async def get_active_file_ids(
         # Notes store attachments in note.data.files as {"id": ...} entries
         if hasattr(Note, "data"):
             await scan_text_refs(
-                "Scanning notes", Note, Note.id, [Note.data]
+                "Scanning notes", Note, Note.id, [Note.data],
             )
-        else:
-            log.debug("Note.data attribute not present — skipping note scan")
 
         await scan_text_refs(
-            "Scanning profile banners", User, User.id, [User.profile_banner_image_url]
+            "Scanning profile banners", User, User.id, [User.profile_banner_image_url],
+            batch_size=1000,
         )
 
-        # Tool results and cloned or forked chats link files only here
+        # Tool results and cloned or forked chats link files only here.
+        # When all file ids are UUIDs, pre-filter in SQL so plain-text rows without
+        # any UUID or collection_name never cross the wire.
         chat_message_cols = [
             column
             for column in (
@@ -5141,12 +6202,21 @@ async def get_active_file_ids(
             if column is not None
         ]
         if chat_message_cols:
+            cm_filter = None
+            if not odd_file_ids:
+                like_clauses = []
+                for col in chat_message_cols:
+                    text_col = cast(col, Text)
+                    like_clauses.append(text_col.like("%-%-%-%-%"))
+                    like_clauses.append(text_col.like("%collection_name%"))
+                cm_filter = or_(*like_clauses)
             await scan_text_refs(
                 "Scanning chat messages",
                 ChatMessage,
                 ChatMessage.id,
                 chat_message_cols,
-                batch_size=50,
+                batch_size=500,
+                extra_filter=cm_filter,
             )
 
     except Exception:
@@ -5158,87 +6228,132 @@ async def get_active_file_ids(
     return active_file_ids, hash_based_collections
 
 
-async def safe_delete_file_by_id(
-    file_id: str, vector_cleaner, db: Optional[AsyncSession] = None
-) -> bool:
-    """
-    Safely delete a file record and its associated vector collections and physical storage.
+def _delete_local_mirrors(refs: list[str]) -> None:
+    """Remove any local upload-dir mirror for deleted remote refs."""
+    upload_dir = UPLOAD_DIR or str(Path(CACHE_DIR).parent / "uploads")
+    for ref in refs:
+        local_path = os.path.join(upload_dir, os.path.basename(ref))
+        try:
+            if os.path.isfile(local_path):
+                os.remove(local_path)
+        except OSError:
+            pass
 
-    This function mirrors the cleanup logic from Open WebUI's delete_file_by_id endpoint:
-    1. Cleans KB vector embeddings (filter by file_id and hash)
-    2. Deletes the standalone file-{id} vector collection
-    3. Deletes the file record from DB (Postgres CASCADEs chat_file/channel_file/
-       knowledge_file; SQLite does not enforce FKs, so cleanup_dangling_junction_rows
-       sweeps those strays separately)
-    4. Deletes the physical file from storage
 
-    Args:
-        file_id: The file ID to delete
-        vector_cleaner: Vector database cleaner instance
-        db: Optional database session to reuse (for efficient bulk operations)
+def _delete_storage_refs_batch(refs: list[str]) -> int:
+    """Bulk-delete storage objects where the provider supports batch APIs, with per-ref fallback."""
+    if not refs:
+        return 0
+    provider = (STORAGE_PROVIDER or "local").lower()
 
-    Returns:
-        True if deletion succeeded, False otherwise
-    """
-    try:
-        async with get_async_db_context(db) as session:
-            file_record = await Files.get_file_by_id(file_id, db=session)
-            if not file_record:
-                return True
-
-            # Clean KB vector embeddings (mirrors delete_file_by_id endpoint logic)
-            # This removes embeddings from knowledge base collections that reference this file
+    if provider == "s3" and hasattr(Storage, "s3_client") and hasattr(Storage, "_extract_s3_key"):
+        deleted = 0
+        for i in range(0, len(refs), 1000):
+            batch = refs[i : i + 1000]
             try:
-                knowledges = await Knowledges.get_knowledges_by_file_id(
-                    file_id, db=session
+                key_pairs = [(r, Storage._extract_s3_key(r)) for r in batch]
+                resp = Storage.s3_client.delete_objects(
+                    Bucket=Storage.bucket_name,
+                    Delete={
+                        "Objects": [{"Key": key} for _r, key in key_pairs],
+                        "Quiet": True,
+                    },
                 )
-                # Cleaners expose no .delete(); per-point deletion goes through
-                # the unified vector client (absent on NoOp deployments).
-                client = getattr(vector_cleaner, "vector_db_client", None)
-                for kb in knowledges:
-                    if client is None:
-                        break
-                    try:
-                        await asyncio.to_thread(
-                            client.delete,
-                            collection_name=kb.id,
-                            filter={"file_id": file_id},
-                        )
-                        if file_record.hash:
-                            await asyncio.to_thread(
-                                client.delete,
-                                collection_name=kb.id,
-                                filter={"hash": file_record.hash},
-                            )
-                    except Exception as e:
-                        log.debug(f"KB embedding cleanup for {kb.id}: {e}")
+                failed_keys = (
+                    {err.get("Key") for err in (resp.get("Errors") or []) if isinstance(err, dict)}
+                    if isinstance(resp, dict)
+                    else set()
+                )
+                succeeded_refs = [r for r, key in key_pairs if key not in failed_keys]
+                deleted += len(succeeded_refs)
+                _delete_local_mirrors(succeeded_refs)
+                for ref, key in key_pairs:
+                    if key in failed_keys:
+                        try:
+                            Storage.delete_file(ref)
+                            deleted += 1
+                        except Exception as inner_e:
+                            log.warning(f"Failed to delete S3 object {ref}: {inner_e}")
             except Exception as e:
-                log.debug(f"Error getting knowledges for file {file_id}: {e}")
+                log.debug(f"S3 batch delete failed, falling back per object: {e}")
+                for ref in batch:
+                    try:
+                        Storage.delete_file(ref)
+                        deleted += 1
+                    except Exception:
+                        pass
+        return deleted
 
-            # Delete the row FIRST, then reclaim bytes/vectors only if it stuck
-            # (Files.delete_file_by_id swallows errors and returns False); the
-            # reverse order could strand a live row over missing content. Matches
-            # Open WebUI's own delete_file_by_id endpoint.
-            row_deleted = await Files.delete_file_by_id(file_id, db=session)
-            if not row_deleted:
-                log.warning(f"File row {file_id} not deleted; keeping its bytes and vectors")
-                return False
+    if provider == "azure" and hasattr(Storage, "container_client") and hasattr(Storage.container_client, "delete_blobs"):
+        deleted = 0
+        for i in range(0, len(refs), 256):
+            batch = refs[i : i + 256]
+            try:
+                Storage.container_client.delete_blobs(*[r.rsplit("/", 1)[-1] for r in batch])
+                deleted += len(batch)
+                _delete_local_mirrors(batch)
+            except Exception as e:
+                log.debug(f"Azure batch delete failed, falling back per object: {e}")
+                for ref in batch:
+                    try:
+                        Storage.delete_file(ref)
+                        deleted += 1
+                    except Exception:
+                        pass
+        return deleted
 
-            await asyncio.to_thread(vector_cleaner.delete_collection, f"file-{file_id}")
-            if file_record.path:
-                try:
-                    await asyncio.to_thread(Storage.delete_file, file_record.path)
-                except Exception as e:
-                    log.debug(f"Error deleting physical file {file_record.path}: {e}")
+    if provider == "gcs" and hasattr(Storage, "bucket") and hasattr(Storage.bucket, "delete_blobs"):
+        deleted = 0
+        for i in range(0, len(refs), 100):
+            batch = refs[i : i + 100]
+            try:
+                pairs = []
+                for ref in batch:
+                    parts = ref.removeprefix("gs://").split("/", 1)
+                    if len(parts) < 2:
+                        Storage.delete_file(ref)
+                        deleted += 1
+                    else:
+                        pairs.append((ref, parts[1]))
+                if pairs:
+                    failed_names: Set[str] = set()
+                    Storage.bucket.delete_blobs(
+                        [name for _r, name in pairs],
+                        on_error=lambda blob: failed_names.add(getattr(blob, "name", str(blob))),
+                    )
+                    succeeded_refs = [r for r, name in pairs if name not in failed_names]
+                    deleted += len(succeeded_refs)
+                    _delete_local_mirrors(succeeded_refs)
+                    for ref, name in pairs:
+                        if name in failed_names:
+                            try:
+                                Storage.delete_file(ref)
+                                deleted += 1
+                            except Exception as inner_e:
+                                log.warning(f"Failed to delete GCS object {ref}: {inner_e}")
+            except Exception as e:
+                log.debug(f"GCS batch delete failed, falling back per object: {e}")
+                for ref in batch:
+                    try:
+                        Storage.delete_file(ref)
+                        deleted += 1
+                    except Exception:
+                        pass
+        return deleted
 
-            return True
+    deleted = 0
+    for ref in refs:
+        try:
+            Storage.delete_file(ref)
+            deleted += 1
+        except Exception as e:
+            log.debug(f"Failed to delete storage object {ref}: {e}")
+    return deleted
 
-    except Exception as e:
-        log.error(f"Error deleting file {file_id}: {e}")
-        return False
 
-
-async def cleanup_orphaned_uploads(grace_hours: int) -> int:
+async def cleanup_orphaned_uploads(
+    grace_hours: int, active_paths: Optional[Set[str]] = None
+) -> int:
     """
     Delete orphaned objects from the configured storage backend
     (local/S3/GCS/Azure). An object is orphaned when its storage ref does
@@ -5246,35 +6361,36 @@ async def cleanup_orphaned_uploads(grace_hours: int) -> int:
 
     Returns the number of objects deleted.
     """
-    active_paths = await _get_active_file_paths()
+    if active_paths is None:
+        active_paths = await _get_active_file_paths()
     deleted_count = 0
 
     provider = (STORAGE_PROVIDER or "local").lower()
+    grace_cutoff = time.time() - grace_hours * 3600
 
     def _list_orphans():
         return [
-            (ref, name)
-            for ref, name, _size, modified_at in iter_storage_objects()
+            ref
+            for ref, name, _size, modified_at in iter_storage_objects(
+                skip_names=active_paths
+            )
             if ref not in active_paths
             and name not in active_paths
-            and not _within_grace(modified_at, grace_hours)
-            # GCS/Azure delete_file extracts the key naively (first segment /
-            # basename) and would delete a DIFFERENT, possibly live blob for
-            # nested names; never touch those.
+            and not _within_grace(modified_at, grace_hours, grace_cutoff)
             and not (provider in ("gcs", "azure") and "/" in name)
         ]
 
     try:
         orphans = await asyncio.to_thread(_list_orphans)
         _prog_tick(0, len(orphans))
-        for ref, name in orphans:
-            _prog_tick()
-            try:
-                await asyncio.to_thread(Storage.delete_file, ref)
-                deleted_count += 1
-            except Exception as e:
-                log.error(f"Failed to delete storage object {name}: {e}")
-            await _pace()
+        batch_size = 500 if provider in ("s3", "azure", "gcs") else 100
+        for i in range(0, len(orphans), batch_size):
+            batch = orphans[i : i + batch_size]
+            deleted_count += await asyncio.to_thread(_delete_storage_refs_batch, batch)
+            _prog_tick(len(batch))
+            await _pace(len(batch))
+    except PruneCancelled:
+        raise
     except Exception as e:
         log.error(f"Error scanning storage for orphans: {e}")
 
@@ -5293,18 +6409,8 @@ async def delete_inactive_users(
     """
     Delete users who have been inactive for the specified number of days.
 
-    The user's files are deliberately NOT deleted here: files follow the
-    unreferenced-only rule in the orphan sweep, so anything the user uploaded
-    into another user's live KB, chat or channel survives, while their own
-    now-unreferenced files fall in the orphan pass of the same run.
-
-    Args:
-        inactive_days: Number of days of inactivity before deletion
-        vector_cleaner: Deletes the user's memory embeddings
-        exempt_admin: Whether to exempt admin users from deletion
-        exempt_pending: Whether to exempt pending users from deletion
-
-    Returns the number of users deleted.
+    The primary admin (first user) is always protected, matching Open WebUI's
+    admin delete route.
     """
     if inactive_days is None:
         return 0
@@ -5313,52 +6419,50 @@ async def delete_inactive_users(
     deleted_count = 0
 
     try:
-        users_to_delete = []
-
-        # Get all users and check activity
-        all_users = (await Users.get_users())["users"]
-
-        for user in all_users:
-            if _is_inactive_user(user, cutoff_time, exempt_admin, exempt_pending):
-                users_to_delete.append(user)
-
-        # No savepoint: the OWUI managers commit their own sessions in the
-        # default (non-session-sharing) configuration, so a savepoint here
-        # would contain no work and only feign atomicity.
-        _prog_tick(0, len(users_to_delete))
+        primary_admin_id = await get_first_user_id()
+        conditions = _inactive_user_sql_conditions(
+            cutoff_time, exempt_admin, exempt_pending, primary_admin_id=primary_admin_id
+        )
         async with get_async_db() as db:
-            for user in users_to_delete:
+            users_to_delete = [
+                (str(uid), email, last_active_at)
+                async for uid, email, last_active_at in stream_rows(
+                    db,
+                    User.id,
+                    User.email,
+                    User.last_active_at,
+                    filter_clause=and_(*conditions),
+                )
+            ]
+
+            _prog_tick(0, len(users_to_delete))
+            for user_id, user_email, last_active_at in users_to_delete:
                 _prog_tick()
                 try:
                     # Delete user's automations and their runs
-                    await delete_user_automations(user.id, db=db)
+                    await delete_user_automations(user_id, db=db)
 
                     # Removed before the user, so a failed delete is retried next pass
                     if not (
-                        await OAuthSessions.delete_sessions_by_user_id(user.id, db=db)
-                        and await Memories.delete_memories_by_user_id(user.id, db=db)
+                        await OAuthSessions.delete_sessions_by_user_id(user_id, db=db)
+                        and await Memories.delete_memories_by_user_id(user_id, db=db)
                     ):
                         log.error(
-                            f"Failed to delete OAuth sessions or memories of user {user.id}; user kept"
+                            f"Failed to delete OAuth sessions or memories of user {user_id}; user kept"
                         )
                         await _pace()
                         continue
                     if vector_cleaner is not None:
                         await asyncio.to_thread(
-                            vector_cleaner.delete_collection, f"user-memory-{user.id}"
+                            vector_cleaner.delete_collection, f"user-memory-{user_id}"
                         )
 
-                    # Auths.delete_auth_by_id wraps Users.delete_user_by_id AND
-                    # removes the auth credential row, matching Open WebUI's
-                    # own admin delete route; plain Users.delete_user_by_id
-                    # would leave email + password hash behind forever.
-                    if await Auths.delete_auth_by_id(user.id, db=db):
+                    if await Auths.delete_auth_by_id(user_id, db=db):
                         deleted_count += 1
                         await _pace()
                         log.info(
-                            f"Deleted inactive user: {user.email} (last active: {user.last_active_at})"
+                            f"Deleted inactive user: {user_email} (last active: {last_active_at})"
                         )
-                        # Like the admin delete: drops live sessions, notifies webhooks
                         try:
                             await publish_event(
                                 Request(
@@ -5373,16 +6477,20 @@ async def delete_inactive_users(
                                     }
                                 ),
                                 EVENTS.USER_DELETED,
-                                subject_id=user.id,
+                                subject_id=user_id,
                                 source="prune",
                             )
                         except Exception as e:
-                            log.warning(f"Could not announce deleted user {user.id}: {e}")
+                            log.warning(f"Could not announce deleted user {user_id}: {e}")
                     else:
-                        log.error(f"Failed to delete user {user.id}")
+                        log.error(f"Failed to delete user {user_id}")
+                except PruneCancelled:
+                    raise
                 except Exception as e:
-                    log.error(f"Failed to delete user {user.id}: {e}")
+                    log.error(f"Failed to delete user {user_id}: {e}")
 
+    except PruneCancelled:
+        raise
     except Exception as e:
         log.error(f"Error during inactive user deletion: {e}")
 
@@ -5527,11 +6635,11 @@ async def delete_orphaned_automations(active_user_ids: Set[str]) -> int:
             batch = []
             owner_checks = {}
 
-            async for auto_id, auto_uid in stream_rows(
-                db, Automation.id, Automation.user_id
+            async for auto_id, auto_uid in _stream_orphan_rows_by_owner(
+                db, Automation, Automation.user_id, active_user_ids
             ):
                 _prog_tick()
-                if await _owner_is_gone(auto_uid, active_user_ids, owner_checks):
+                if await _owner_is_gone(auto_uid, active_user_ids, owner_checks, db=db):
                     batch.append(str(auto_id))
 
                 if len(batch) >= batch_size:
@@ -5640,34 +6748,17 @@ async def delete_orphaned_automation_runs() -> int:
         raise
 
 
-async def count_orphaned_memory_rows(active_user_ids) -> int:
-    """Count memory rows whose owner no longer exists."""
-    try:
-        async with get_async_db_context() as db:
-            n = 0
-            async for _mid, mem_uid in stream_rows(db, Memory.id, Memory.user_id):
-                if str(mem_uid) not in active_user_ids:
-                    n += 1
-            return n
-    except Exception as e:
-        log.debug(f"Error counting orphaned memory rows: {e}")
-        return 0
-
-
 async def delete_orphaned_memory_rows(active_user_ids) -> int:
-    """Delete memory rows whose owner no longer exists.
-
-    Open WebUI's user deletion does not cascade into the memory table, so a
-    deleted user's memories linger as rows forever (their vector collection is
-    reaped by the general sweep, the rows were not).
-    """
+    """Delete memory rows whose owner no longer exists."""
     deleted = 0
     try:
         async with get_async_db_context() as db:
             batch = []
             owner_checks = {}
-            async for mem_id, mem_uid in stream_rows(db, Memory.id, Memory.user_id):
-                if await _owner_is_gone(mem_uid, active_user_ids, owner_checks):
+            async for mem_id, mem_uid in _stream_orphan_rows_by_owner(
+                db, Memory, Memory.user_id, active_user_ids
+            ):
+                if await _owner_is_gone(mem_uid, active_user_ids, owner_checks, db=db):
                     batch.append(mem_id)
                 if len(batch) >= 500:
                     result = await db.execute(delete(Memory).where(Memory.id.in_(batch)))
@@ -5682,6 +6773,8 @@ async def delete_orphaned_memory_rows(active_user_ids) -> int:
                 await _pace(len(batch))
         if deleted:
             log.info(f"Deleted {deleted} orphaned memory rows")
+    except PruneCancelled:
+        raise
     except Exception as e:
         log.error(f"Error deleting orphaned memory rows: {e}")
     return deleted
@@ -5712,23 +6805,18 @@ def cleanup_audio_cache(max_age_days: Optional[int] = 30) -> int:
             continue
 
         try:
-            for file_path in audio_dir.iterdir():
-                if not file_path.is_file():
-                    continue
-
-                stat_info = file_path.stat()
-                file_mtime = stat_info.st_mtime
-                if file_mtime < cutoff_time:
+            with os.scandir(audio_dir) as entries:
+                for entry in entries:
                     try:
-                        file_size = stat_info.st_size
-                        file_path.unlink()
-                        deleted_count += 1
-                        total_size_deleted += file_size
-                        log.debug(
-                            f"Deleted audio cache file: {file_path} ({file_size} bytes)"
-                        )
+                        if not entry.is_file():
+                            continue
+                        stat_info = entry.stat()
+                        if stat_info.st_mtime < cutoff_time:
+                            os.unlink(entry.path)
+                            deleted_count += 1
+                            total_size_deleted += stat_info.st_size
                     except Exception as e:
-                        log.error(f"Failed to delete audio file {file_path}: {e}")
+                        log.error(f"Failed to delete audio file {entry.path}: {e}")
 
         except Exception as e:
             log.error(f"Error cleaning audio directory {audio_dir}: {e}")
@@ -5753,6 +6841,8 @@ async def run_prune(form_data: PruneDataForm) -> dict:
         }
 
     _CANCEL["active"] = False  # a stale cancel must never abort a fresh pass
+    _CANCEL["last_redis_check"] = 0.0
+    await asyncio.to_thread(_redis_set_cancel, False)
     try:
         _prog_begin("preview" if form_data.dry_run else "execute")
         # Get vector database cleaner based on configuration
@@ -5767,23 +6857,51 @@ async def run_prune(form_data: PruneDataForm) -> dict:
         if form_data.dry_run:
             log.info("Starting data pruning preview (dry run)")
 
-            # Get counts for all enabled operations
+            # Single lightweight scan of users, files, KBs, shared grants and timer parents
             _prog_stage("Loading users")
-            all_users = (await Users.get_users())["users"]
-            active_user_ids = _active_user_ids_excluding_inactive(all_users, form_data)
-            # Single preservation decision: off-flag and shared exemption
-            # protect KB contents (files, vectors, metadata), not just rows
-            _prog_stage("Deciding which knowledge bases to keep")
-            active_kb_ids = await get_preserved_kb_ids(form_data, active_user_ids)
-            active_file_ids, hash_based_collections = await get_active_file_ids(
-                active_user_ids=active_user_ids, preserved_kb_ids=active_kb_ids
+            all_users = await get_user_activity_rows()
+            primary_admin_id = await get_first_user_id()
+            all_user_ids = {uid for uid, _role, _la in all_users}
+            active_user_ids = _active_user_ids_excluding_inactive(
+                all_users, form_data, primary_admin_id=primary_admin_id
             )
-            # Vector collections follow file ROWS (like storage bytes), so
-            # grace-protected and sweep-deferred rows keep their embeddings
-            all_file_row_ids = await get_all_file_row_ids()
+
+            _prog_stage("Indexing file rows")
+            file_meta = await _scan_file_metadata(form_data.orphan_file_grace_hours)
+
+            _prog_stage("Deciding which knowledge bases to keep")
+            kb_user_map = await get_kb_user_map()
+            shared_by_type = await get_all_shared_resource_ids(
+                _needed_shared_resource_types(form_data),
+                active_user_ids,
+                expand_folders=False,
+            )
+
+            active_kb_ids = await get_preserved_kb_ids(
+                form_data,
+                active_user_ids,
+                kb_map=kb_user_map,
+                shared_kbs=shared_by_type.get("knowledge"),
+            )
+            active_file_ids, hash_based_collections = await get_active_file_ids(
+                active_user_ids=active_user_ids,
+                preserved_kb_ids=active_kb_ids,
+                all_file_ids=file_meta["all_ids"],
+            )
+            all_file_row_ids = file_meta["all_ids"]
+
+            timer_parent_ids = None
+            if form_data.days is not None:
+                async with get_async_db_context() as db:
+                    timer_parent_ids = await _get_timer_parent_chat_ids(db)
 
             orphaned_counts = await count_orphaned_records(
-                form_data, active_file_ids, active_user_ids
+                form_data,
+                active_file_ids,
+                active_user_ids,
+                file_meta=file_meta,
+                shared_by_type=shared_by_type,
+                timer_parent_ids=timer_parent_ids,
             )
 
             _prog_stage("Counting inactive users")
@@ -5792,6 +6910,7 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                 form_data.exempt_admin_users,
                 form_data.exempt_pending_users,
                 all_users,
+                primary_admin_id=primary_admin_id,
             )
             _prog_stage("Counting old chats")
             old_chats = await count_old_chats(
@@ -5799,6 +6918,7 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                 form_data.exempt_archived_chats,
                 form_data.exempt_chats_in_folders,
                 form_data.exempt_pinned_chats,
+                timer_parent_ids=timer_parent_ids,
             )
             old_knowledge_bases = await count_old_knowledge_bases(
                 form_data.delete_knowledge_bases_older_than_days,
@@ -5806,16 +6926,16 @@ async def run_prune(form_data: PruneDataForm) -> dict:
             )
             _prog_stage("Scanning storage for orphaned uploads")
             orphaned_uploads = await count_orphaned_uploads(
-                form_data.orphan_file_grace_hours
+                form_data.orphan_file_grace_hours,
+                active_paths=file_meta["active_paths"],
             )
             _prog_stage("Scanning vector collections")
-            # A KB or user the run deletes takes its collection along; counted there
-            all_kb_ids = set(await get_kb_user_map())
+            all_kb_ids = set(kb_user_map)
             orphaned_vector_collections = await asyncio.to_thread(
                 vector_cleaner.count_orphaned_collections,
                 all_file_row_ids,
                 all_kb_ids | hash_based_collections,
-                {str(user.id) for user in all_users},
+                all_user_ids,
             )
             _prog_stage("Checking the knowledge-base search index")
             orphaned_kb_metadata = (
@@ -5828,18 +6948,26 @@ async def run_prune(form_data: PruneDataForm) -> dict:
             stale_kb_files = 0
             if form_data.delete_stale_kb_chunks:
                 stale = await get_stale_kb_file_ids(
-                    vector_cleaner, active_kb_ids, form_data.orphan_file_grace_hours
+                    vector_cleaner,
+                    active_kb_ids,
+                    form_data.orphan_file_grace_hours,
+                    recent_file_ids=file_meta["recent_ids"],
                 )
                 stale_kb_files = sum(len(file_ids) for file_ids in stale.values())
             orphaned_memories = 0
             if form_data.delete_orphaned_memories:
-                memory_ids_by_user = await get_memory_ids_by_user(active_user_ids)
+                memory_ids_by_user, orphaned_mem_rows = await get_memory_ids_by_user(
+                    active_user_ids, return_orphan_count=True
+                )
                 _prog_stage(
                     "Reconciling memory embeddings", len(memory_ids_by_user)
                 )
-                orphaned_memories = await asyncio.to_thread(
-                    vector_cleaner.count_orphaned_memories, memory_ids_by_user
-                ) + await count_orphaned_memory_rows(active_user_ids)
+                orphaned_memories = (
+                    await asyncio.to_thread(
+                        vector_cleaner.count_orphaned_memories, memory_ids_by_user
+                    )
+                    + orphaned_mem_rows
+                )
             _prog_stage("Counting audio cache files")
             audio_cache_files = await asyncio.to_thread(
                 count_audio_cache_files, form_data.audio_cache_max_age_days
@@ -5905,12 +7033,13 @@ async def run_prune(form_data: PruneDataForm) -> dict:
         else:
             log.info("Skipping inactive user deletion (disabled)")
 
-        # Stage 1: Delete old chats — stream IDs only to avoid loading full chat JSON
+        # Stage 1: Delete old chats — keyset-stream on (updated_at, id) and batch-delete
         if form_data.days is not None:
             cutoff_time = int(time.time()) - (form_data.days * 86400)
 
             async with get_async_db() as db:
-                conditions = _old_chat_filter(cutoff_time)
+                timer_parent_ids = await _get_timer_parent_chat_ids(db)
+                conditions = _old_chat_filter(cutoff_time, timer_parent_ids)
                 if form_data.exempt_archived_chats:
                     conditions &= or_(Chat.archived == False, Chat.archived == None)
                 if form_data.exempt_pinned_chats and hasattr(Chat, "pinned"):
@@ -5923,14 +7052,18 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                     "Deleting old chats", await _count_rows(db, Chat, conditions)
                 )
                 deleted = 0
-                async for (chat_id,) in stream_rows(
-                    db, Chat.id, filter_clause=conditions
-                ):
-                    if await delete_chat_with_orphan_tags(chat_id, db):
-                        deleted += 1
-                    _prog_tick()
-                    await db.commit()
-                    await _pace()
+                chat_batch: list[str] = []
+                async for chat_id in _stream_old_chat_ids(db, conditions):
+                    chat_batch.append(chat_id)
+                    if len(chat_batch) >= 200:
+                        deleted += await _delete_chats_batch(db, chat_batch)
+                        _prog_tick(len(chat_batch))
+                        await _pace(len(chat_batch))
+                        chat_batch.clear()
+                if chat_batch:
+                    deleted += await _delete_chats_batch(db, chat_batch)
+                    _prog_tick(len(chat_batch))
+                    await _pace(len(chat_batch))
                 if deleted > 0:
                     log.info(
                         f"Deleting {deleted} old chats (idle for {form_data.days} days)"
@@ -5976,51 +7109,42 @@ async def run_prune(form_data: PruneDataForm) -> dict:
         log.info("Building preservation set")
 
         _prog_stage("Building preservation set")
-        active_user_ids = {str(user.id) for user in (await Users.get_users())["users"]}
+        active_user_ids = await get_all_user_ids()
         log.info(f"Found {len(active_user_ids)} active users")
 
-        active_kb_ids = await get_preserved_kb_ids(form_data, active_user_ids)
+        shared_by_type = await get_all_shared_resource_ids(
+            _needed_shared_resource_types(form_data),
+            active_user_ids,
+            expand_folders=False,
+        )
+
+        active_kb_ids = await get_preserved_kb_ids(
+            form_data, active_user_ids, shared_kbs=shared_by_type.get("knowledge")
+        )
         log.info(f"Found {len(active_kb_ids)} preserved knowledge bases")
         owner_checks = {}
 
-        # Shared exemptions for the orphan loops below: resources a living
-        # principal can still reach are kept
-        shared_models = (
-            await get_shared_resource_ids("model", active_user_ids)
-            if form_data.delete_orphaned_models
-            and form_data.exempt_shared_orphaned_models
-            else set()
-        )
-        shared_prompts = (
-            await get_shared_resource_ids("prompt", active_user_ids)
-            if form_data.delete_orphaned_prompts
-            and form_data.exempt_shared_orphaned_prompts
-            else set()
-        )
-        shared_tools = (
-            await get_shared_resource_ids("tool", active_user_ids)
-            if form_data.delete_orphaned_tools
-            and form_data.exempt_shared_orphaned_tools
-            else set()
-        )
+        shared_models = shared_by_type.get("model", set())
+        shared_prompts = shared_by_type.get("prompt", set())
+        shared_tools = shared_by_type.get("tool", set())
         preserved_folder_ids = (
-            await get_preserved_folder_ids(form_data, active_user_ids)
+            await get_preserved_folder_ids(
+                form_data, active_user_ids, shared_folders=shared_by_type.get("folder")
+            )
             if form_data.delete_orphaned_notes or form_data.delete_orphaned_folders
             else set()
         )
         preserved_note_ids = (
             await get_preserved_note_ids(
-                form_data, active_user_ids, preserved_folder_ids
+                form_data,
+                active_user_ids,
+                preserved_folder_ids,
+                shared_notes=shared_by_type.get("note"),
             )
             if form_data.delete_orphaned_notes
             else set()
         )
-        shared_skills = (
-            await get_shared_resource_ids("skill", active_user_ids)
-            if form_data.delete_orphaned_skills
-            and getattr(form_data, "exempt_shared_orphaned_skills", True)
-            else set()
-        )
+        shared_skills = shared_by_type.get("skill", set())
 
         # Stage 3: Delete orphaned database records
         log.info("Deleting orphaned database records")
@@ -6030,24 +7154,17 @@ async def run_prune(form_data: PruneDataForm) -> dict:
             _prog_stage("Deleting orphaned knowledge bases")
             deleted_kb_ids = []
             async with get_async_db() as db:
-                # Stream ids — get_knowledge_bases() paginates (limit=30) and
-                # eager-loads file payloads, silently masking orphans past page 1
                 orphan_kb_ids = []
-                async for kb_id, owner_id in stream_rows(
-                    db, Knowledge.id, Knowledge.user_id
+                async for kb_id, owner_id in _stream_orphan_rows_by_owner(
+                    db, Knowledge, Knowledge.user_id, active_user_ids
                 ):
-                    # active_kb_ids folds in live owners, the off-flag and the
-                    # shared exemption. The owner_id re-check mirrors the sibling
-                    # loops and the count path and closes a TOCTOU window: the
-                    # snapshot predates the (long, throttled) pass, so a KB
-                    # a live user creates mid-pass would otherwise be deleted.
                     if str(kb_id) not in active_kb_ids and await _owner_is_gone(
-                        owner_id, active_user_ids, owner_checks
+                        owner_id, active_user_ids, owner_checks, db=db
                     ):
                         orphan_kb_ids.append(str(kb_id))
                 _prog_tick(0, len(orphan_kb_ids))
                 for kb_id in orphan_kb_ids:
-                    _raise_if_cancelled()  # per-collection to_thread has no _pace
+                    _raise_if_cancelled()
                     _prog_tick()
                     if await asyncio.to_thread(
                         vector_cleaner.delete_collection, kb_id
@@ -6058,12 +7175,10 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                         await db.commit()
                         await _pace()
 
-            # Remove each deleted KB's search-metadata embedding too
             if deleted_kb_ids:
                 await asyncio.to_thread(
                     vector_cleaner.delete_kb_metadata, deleted_kb_ids
                 )
-
             if deleted_kbs > 0:
                 log.info(f"Deleted {deleted_kbs} orphaned knowledge bases")
         else:
@@ -6074,22 +7189,30 @@ async def run_prune(form_data: PruneDataForm) -> dict:
 
         deleted_others = 0
 
-        # Chats — stream IDs + user_ids, filter via Python set membership
-        # to avoid SQLite's ~999 parameter limit with NOT IN clauses
+        # Chats — use DISTINCT user_id index fast path + batched deletes
         if form_data.delete_orphaned_chats:
             chats_deleted = 0
             async with get_async_db() as db:
-                _prog_stage(
-                    "Deleting chats of deleted users", await _count_rows(db, Chat)
-                )
-                async for chat_id, chat_uid in stream_rows(db, Chat.id, Chat.user_id):
-                    _prog_tick()
-                    if await _owner_is_gone(chat_uid, active_user_ids, owner_checks):
-                        if await Chats.delete_chat_by_id(chat_id, db=db):
-                            chats_deleted += 1
-                            deleted_others += 1
-                        await db.commit()
-                        await _pace()
+                _prog_stage("Deleting chats of deleted users")
+                chat_batch: list[str] = []
+                async for chat_id, chat_uid in _stream_orphan_rows_by_owner(
+                    db, Chat, Chat.user_id, active_user_ids
+                ):
+                    if await _owner_is_gone(chat_uid, active_user_ids, owner_checks, db=db):
+                        chat_batch.append(chat_id)
+                        if len(chat_batch) >= 200:
+                            n_del = await _delete_chats_batch(db, chat_batch)
+                            chats_deleted += n_del
+                            deleted_others += n_del
+                            _prog_tick(len(chat_batch))
+                            await _pace(len(chat_batch))
+                            chat_batch.clear()
+                if chat_batch:
+                    n_del = await _delete_chats_batch(db, chat_batch)
+                    chats_deleted += n_del
+                    deleted_others += n_del
+                    _prog_tick(len(chat_batch))
+                    await _pace(len(chat_batch))
             if chats_deleted > 0:
                 log.info(f"Deleted {chats_deleted} orphaned chats")
         else:
@@ -6099,14 +7222,14 @@ async def run_prune(form_data: PruneDataForm) -> dict:
             tools_deleted = 0
             _prog_stage("Deleting orphaned tools")
             async with get_async_db() as db:
-                for tool in await Tools.get_tools(db=db):
+                async for tool_id, tool_uid in _stream_orphan_rows_by_owner(
+                    db, Tool, Tool.user_id, active_user_ids
+                ):
                     _prog_tick()
-                    if await _owner_is_gone(
-                        tool.user_id, active_user_ids, owner_checks
-                    ):
-                        if str(tool.id) in shared_tools:
+                    if await _owner_is_gone(tool_uid, active_user_ids, owner_checks, db=db):
+                        if str(tool_id) in shared_tools:
                             continue
-                        await Tools.delete_tool_by_id(tool.id, db=db)
+                        await Tools.delete_tool_by_id(tool_id, db=db)
                         tools_deleted += 1
                         deleted_others += 1
                         await db.commit()
@@ -6120,12 +7243,12 @@ async def run_prune(form_data: PruneDataForm) -> dict:
             functions_deleted = 0
             _prog_stage("Deleting orphaned functions")
             async with get_async_db() as db:
-                for function in await Functions.get_functions(db=db):
+                async for fn_id, fn_uid in _stream_orphan_rows_by_owner(
+                    db, Function, Function.user_id, active_user_ids
+                ):
                     _prog_tick()
-                    if await _owner_is_gone(
-                        function.user_id, active_user_ids, owner_checks
-                    ):
-                        await Functions.delete_function_by_id(function.id, db=db)
+                    if await _owner_is_gone(fn_uid, active_user_ids, owner_checks, db=db):
+                        await Functions.delete_function_by_id(fn_id, db=db)
                         functions_deleted += 1
                         deleted_others += 1
                         await db.commit()
@@ -6139,10 +7262,11 @@ async def run_prune(form_data: PruneDataForm) -> dict:
             notes_deleted = 0
             _prog_stage("Deleting orphaned notes")
             async with get_async_db() as db:
-                # Stream raw columns — Notes.get_notes() paginates (limit=50)
-                async for note_id, note_uid in stream_rows(db, Note.id, Note.user_id):
+                async for note_id, note_uid in _stream_orphan_rows_by_owner(
+                    db, Note, Note.user_id, active_user_ids
+                ):
                     _prog_tick()
-                    if await _owner_is_gone(note_uid, active_user_ids, owner_checks):
+                    if await _owner_is_gone(note_uid, active_user_ids, owner_checks, db=db):
                         if str(note_id) in preserved_note_ids:
                             continue
                         await Notes.delete_note_by_id(note_id, db=db)
@@ -6159,14 +7283,14 @@ async def run_prune(form_data: PruneDataForm) -> dict:
             skills_deleted = 0
             _prog_stage("Deleting orphaned skills")
             async with get_async_db() as db:
-                for skill in await Skills.get_skills(db=db):
+                async for skill_id, skill_uid in _stream_orphan_rows_by_owner(
+                    db, Skill, Skill.user_id, active_user_ids
+                ):
                     _prog_tick()
-                    if await _owner_is_gone(
-                        skill.user_id, active_user_ids, owner_checks
-                    ):
-                        if str(skill.id) in shared_skills:
+                    if await _owner_is_gone(skill_uid, active_user_ids, owner_checks, db=db):
+                        if str(skill_id) in shared_skills:
                             continue
-                        await Skills.delete_skill_by_id(skill.id, db=db)
+                        await Skills.delete_skill_by_id(skill_id, db=db)
                         skills_deleted += 1
                         deleted_others += 1
                         await db.commit()
@@ -6180,13 +7304,11 @@ async def run_prune(form_data: PruneDataForm) -> dict:
             prompts_deleted = 0
             _prog_stage("Deleting orphaned prompts")
             async with get_async_db() as db:
-                # Stream raw columns — Prompts.get_prompts() validates every row
-                # into PromptModel and aborts the run on legacy rows (NULL tags)
-                async for _pid, command, prompt_uid in stream_rows(
-                    db, Prompt.id, Prompt.command, Prompt.user_id
+                async for _pid, prompt_uid, command in _stream_orphan_rows_by_owner(
+                    db, Prompt, Prompt.user_id, active_user_ids, extra_cols=(Prompt.command,)
                 ):
                     _prog_tick()
-                    if await _owner_is_gone(prompt_uid, active_user_ids, owner_checks):
+                    if await _owner_is_gone(prompt_uid, active_user_ids, owner_checks, db=db):
                         if str(_pid) in shared_prompts:
                             continue
                         await Prompts.delete_prompt_by_command(command, db=db)
@@ -6203,14 +7325,14 @@ async def run_prune(form_data: PruneDataForm) -> dict:
             models_deleted = 0
             _prog_stage("Deleting orphaned models")
             async with get_async_db() as db:
-                for model in await Models.get_all_models(db=db):
+                async for model_id, model_uid in _stream_orphan_rows_by_owner(
+                    db, Model, Model.user_id, active_user_ids
+                ):
                     _prog_tick()
-                    if await _owner_is_gone(
-                        model.user_id, active_user_ids, owner_checks
-                    ):
-                        if str(model.id) in shared_models:
+                    if await _owner_is_gone(model_uid, active_user_ids, owner_checks, db=db):
+                        if str(model_id) in shared_models:
                             continue
-                        await Models.delete_model_by_id(model.id, db=db)
+                        await Models.delete_model_by_id(model_id, db=db)
                         models_deleted += 1
                         deleted_others += 1
                         await db.commit()
@@ -6225,35 +7347,47 @@ async def run_prune(form_data: PruneDataForm) -> dict:
             deleted_folder_ids = []
             _prog_stage("Deleting orphaned folders")
             async with get_async_db() as db:
-                for folder in await get_all_folders(db=db):
-                    _prog_tick()
-                    if await _owner_is_gone(
-                        folder.user_id, active_user_ids, owner_checks
-                    ):
-                        if folder.id in preserved_folder_ids:
+                folder_batch: list[str] = []
+
+                async def _flush_folders():
+                    nonlocal folders_deleted, deleted_others
+                    if not folder_batch:
+                        return
+                    result = await db.execute(delete(Folder).where(Folder.id.in_(folder_batch)))
+                    if AccessGrant is not None:
+                        await db.execute(
+                            delete(AccessGrant).where(
+                                and_(
+                                    AccessGrant.resource_type == "folder",
+                                    AccessGrant.resource_id.in_(folder_batch),
+                                )
+                            )
+                        )
+                    if FolderViewState is not None:
+                        await db.execute(
+                            delete(FolderViewState).where(
+                                FolderViewState.folder_id.in_(folder_batch)
+                            )
+                        )
+                    n_del = result.rowcount or 0
+                    folders_deleted += n_del
+                    deleted_others += n_del
+                    deleted_folder_ids.extend(folder_batch)
+                    _prog_tick(len(folder_batch))
+                    await db.commit()
+                    await _pace(len(folder_batch))
+                    folder_batch.clear()
+
+                async for folder_id, folder_uid in _stream_orphan_rows_by_owner(
+                    db, Folder, Folder.user_id, active_user_ids
+                ):
+                    if await _owner_is_gone(folder_uid, active_user_ids, owner_checks, db=db):
+                        if str(folder_id) in preserved_folder_ids:
                             continue
-                        # Open WebUI's folder delete would take kept shared subfolders with it
-                        await db.execute(delete(Folder).where(Folder.id == folder.id))
-                        if AccessGrant is not None:
-                            await db.execute(
-                                delete(AccessGrant).where(
-                                    and_(
-                                        AccessGrant.resource_type == "folder",
-                                        AccessGrant.resource_id == folder.id,
-                                    )
-                                )
-                            )
-                        if FolderViewState is not None:
-                            await db.execute(
-                                delete(FolderViewState).where(
-                                    FolderViewState.folder_id == folder.id
-                                )
-                            )
-                        folders_deleted += 1
-                        deleted_folder_ids.append(folder.id)
-                        deleted_others += 1
-                        await db.commit()
-                        await _pace()
+                        folder_batch.append(str(folder_id))
+                        if len(folder_batch) >= 200:
+                            await _flush_folders()
+                await _flush_folders()
             if deleted_folder_ids and hasattr(
                 Memories, "delete_memories_by_folder_ids"
             ):
@@ -6342,44 +7476,77 @@ async def run_prune(form_data: PruneDataForm) -> dict:
             log.info("Skipping age-based channel message deletion (disabled)")
 
         # Stage 4: Clean up orphaned physical files and vector collections.
-        # Compute preservation sets after Stage 3 deletions — files that
-        # were only referenced by now-deleted chats/KBs should no longer
-        # be considered active.  This is safe with the streaming-based
-        # get_active_file_ids() that replaced the OOM-prone ORM version.
-        # Again: KBs, chats and channels deleted above left their link rows behind
         _prog_stage("Cleaning junction tables")
         await cleanup_dangling_junction_rows()
         log.info("Computing preservation sets after deletions")
         _prog_stage("Computing preservation set")
-        active_user_ids = {str(user.id) for user in (await Users.get_users())["users"]}
+        active_user_ids = await get_all_user_ids()
         active_kb_ids = await get_preserved_kb_ids(form_data, active_user_ids)
-        active_file_ids, _ = await get_active_file_ids(
+        active_file_ids, hash_based_collections = await get_active_file_ids(
             active_user_ids=active_user_ids, preserved_kb_ids=active_kb_ids
         )
 
         deleted_files = 0
-        # A file is orphaned only when unreferenced: a deleted uploader's files
-        # can still back another user's live KB or chat. Fresh uploads get a
-        # grace window (upload and first reference are separate requests).
+        # A file is orphaned only when unreferenced; batch-check links & delete rows/storage
         grace_cutoff = int(time.time()) - max(
             0, int(getattr(form_data, "orphan_file_grace_hours", 0) or 0)
         ) * 3600
+        age_filter = or_(File.created_at.is_(None), File.created_at <= grace_cutoff)
         async with get_async_db() as db:
-            _prog_stage("Sweeping orphaned files", await _count_rows(db, File))
-            async for fid, _uid, created_at in stream_rows(
-                db, File.id, File.user_id, File.created_at
+            _prog_stage("Sweeping orphaned files", await _count_rows(db, File, age_filter))
+            candidate_batch: list[tuple[str, Optional[str]]] = []
+
+            async def _flush_orphan_files():
+                nonlocal deleted_files
+                if not candidate_batch:
+                    return
+                batch_ids = [fid for fid, _path in candidate_batch]
+                linked_ids = await _linked_file_ids_in_batch(db, batch_ids)
+                to_delete = [
+                    (fid, path)
+                    for fid, path in candidate_batch
+                    if fid not in linked_ids
+                ]
+                candidate_batch.clear()
+                if not to_delete:
+                    return
+                del_ids = [fid for fid, _path in to_delete]
+                succeeded_paths: list[str] = []
+                try:
+                    result = await db.execute(delete(File).where(File.id.in_(del_ids)))
+                    await db.commit()
+                    deleted_files += result.rowcount or 0
+                    succeeded_paths = [path for _fid, path in to_delete if path]
+                except Exception as e:
+                    await db.rollback()
+                    log.warning(f"Batch file row delete failed, falling back per file: {e}")
+                    for fid, fpath in to_delete:
+                        try:
+                            res = await db.execute(delete(File).where(File.id == fid))
+                            await db.commit()
+                            if res.rowcount:
+                                deleted_files += res.rowcount
+                                if fpath:
+                                    succeeded_paths.append(fpath)
+                        except Exception as inner_e:
+                            await db.rollback()
+                            log.warning(f"File row {fid} not deleted; keeping its bytes: {inner_e}")
+                if succeeded_paths:
+                    await asyncio.to_thread(_delete_storage_refs_batch, succeeded_paths)
+                # Standalone file-{id} vector collections are swept in bulk by
+                # cleanup_orphaned_collections immediately below.
+                await _pace(len(del_ids))
+
+            async for fid, fpath in stream_rows(
+                db, File.id, File.path, filter_clause=age_filter
             ):
                 _prog_tick()
-                if created_at is not None and created_at > grace_cutoff:
-                    continue
                 file_id = str(fid)
-                if file_id not in active_file_ids and not await _file_is_linked(
-                    file_id
-                ):
-                    if await safe_delete_file_by_id(fid, vector_cleaner, db=db):
-                        deleted_files += 1
-                    await db.commit()
-                    await _pace()
+                if file_id not in active_file_ids:
+                    candidate_batch.append((file_id, fpath))
+                    if len(candidate_batch) >= 250:
+                        await _flush_orphan_files()
+            await _flush_orphan_files()
 
         if deleted_files > 0:
             log.info(f"Deleted {deleted_files} orphaned files")
@@ -6406,10 +7573,8 @@ async def run_prune(form_data: PruneDataForm) -> dict:
         # Use modular vector database cleanup
         _prog_stage("Cleaning vector collections")
         warnings = []
-        # Vector collections follow file ROWS (like storage bytes): any row
-        # that survived the file sweep (referenced or grace-protected) keeps
-        # its embeddings.
-        referenced = {}
+        # Reuse hash_based_collections from Stage 4's scan above (avoids a full 2nd DB scan).
+        referenced = {"hash_based_collections": hash_based_collections}
         load_active_ids = _blocking_on_loop(
             lambda: get_current_active_ids(form_data, referenced)
         )
@@ -6420,8 +7585,7 @@ async def run_prune(form_data: PruneDataForm) -> dict:
             warnings.append(f"Vector cleanup warning: {vector_error}")
             log.warning(f"Vector cleanup completed with errors: {vector_error}")
 
-        # Clean orphaned KB metadata embeddings (KBs deleted outside the tool,
-        # or by older versions that did not remove the metadata entry).
+        # Clean orphaned KB metadata embeddings
         if form_data.delete_orphaned_kb_metadata:
             _prog_stage("Cleaning the knowledge-base search index")
             deleted_kb_meta = await asyncio.to_thread(
@@ -6456,7 +7620,7 @@ async def run_prune(form_data: PruneDataForm) -> dict:
             deleted_mem = await asyncio.to_thread(
                 vector_cleaner.cleanup_orphaned_memories,
                 active_user_ids,
-                _blocking_on_loop(get_user_memory_ids),
+                _blocking_on_loop(get_memory_ids_by_user),
             )
             if deleted_mem > 0:
                 log.info(f"Deleted {deleted_mem} orphaned memories")
@@ -6490,6 +7654,8 @@ async def run_prune(form_data: PruneDataForm) -> dict:
         # Always release lock, even if operation fails or is cancelled
         # (PruneCancelled is a BaseException and passes straight through here).
         _CANCEL["active"] = False
+        _CANCEL["last_redis_check"] = 0.0
+        await asyncio.to_thread(_redis_set_cancel, False)
         _prog_end()
         PruneLock.release()
 
@@ -6891,7 +8057,7 @@ def asset_register(
 # manual admin UI + API (same deletion engine as the automatic passes)
 # ============================================================================
 
-PLUGIN_VERSION = "0.12.2"
+PLUGIN_VERSION = "0.12.3"
 MAX_RUN_LOG_LINES = 4000
 MAX_RUNS_KEPT = 20
 
@@ -6980,6 +8146,140 @@ def _claim(key: str, ttl_seconds: int) -> bool:
 
 RUN_LOCK_TTL = int(PruneLock.LOCK_TIMEOUT.total_seconds())
 _RUN_LOCK_TOKEN = {"value": None}
+_REDIS_UNLOCK_LUA = (
+    'if redis.call("get", KEYS[1]) == ARGV[1] then '
+    'return redis.call("del", KEYS[1]) else return 0 end'
+)
+_REDIS_EXPIRE_LUA = (
+    'if redis.call("get", KEYS[1]) == ARGV[1] then '
+    'return redis.call("expire", KEYS[1], ARGV[2]) else return 0 end'
+)
+
+
+def _redis_sync_progress() -> None:
+    r = _redis()
+    if r is None:
+        return
+    key = f"{_STATE['redis_prefix']}:prune:progress"
+    with _PROGRESS_SYNC["io_lock"]:
+        snapshot = dict(_PROGRESS)
+        try:
+            if snapshot.get("active"):
+                r.set(key, json.dumps(snapshot), ex=RUN_LOCK_TTL)
+            else:
+                r.delete(key)
+        except Exception:
+            pass
+
+
+def _redis_is_locked() -> bool:
+    r = _redis()
+    if r is None:
+        return False
+    try:
+        return bool(r.exists(f"{_STATE['redis_prefix']}:prune:running"))
+    except Exception:
+        return False
+
+
+def _redis_get_progress() -> Optional[dict]:
+    if _PROGRESS.get("active"):
+        return dict(_PROGRESS)
+    r = _redis()
+    if r is None:
+        return None
+    try:
+        raw = r.get(f"{_STATE['redis_prefix']}:prune:progress")
+        if raw:
+            data = json.loads(raw)
+            if data.get("active"):
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def _redis_cancel_active() -> bool:
+    r = _redis()
+    if r is None:
+        return False
+    try:
+        return bool(r.exists(f"{_STATE['redis_prefix']}:prune:cancel"))
+    except Exception:
+        return False
+
+
+def _redis_set_cancel(active: bool) -> None:
+    r = _redis()
+    if r is None:
+        return
+    key = f"{_STATE['redis_prefix']}:prune:cancel"
+    try:
+        if active:
+            r.set(key, "1", ex=300)
+        else:
+            r.delete(key)
+    except Exception:
+        pass
+
+
+def _redis_save_run(run: dict) -> None:
+    r = _redis()
+    if r is None:
+        return
+    prefix = _STATE["redis_prefix"]
+    try:
+        payload = json.dumps(run)
+        r.set(f"{prefix}:prune:run:{run['id']}", payload, ex=86400)
+        list_key = f"{prefix}:prune:run-ids"
+        r.lrem(list_key, 0, run["id"])
+        r.lpush(list_key, run["id"])
+        r.ltrim(list_key, 0, MAX_RUNS_KEPT - 1)
+        r.expire(list_key, 86400)
+    except Exception:
+        pass
+
+
+def _redis_load_run(run_id: str) -> Optional[dict]:
+    for item in _STATE["runs"]:
+        if item["id"] == run_id:
+            return item
+    r = _redis()
+    if r is None:
+        return None
+    try:
+        raw = r.get(f"{_STATE['redis_prefix']}:prune:run:{run_id}")
+        return json.loads(raw) if raw else None
+    except Exception:
+        return None
+
+
+def _redis_list_runs() -> list[dict]:
+    r = _redis()
+    if r is None:
+        return list(_STATE["runs"])
+    prefix = _STATE["redis_prefix"]
+    try:
+        run_ids = r.lrange(f"{prefix}:prune:run-ids", 0, MAX_RUNS_KEPT - 1)
+        if not run_ids:
+            return list(_STATE["runs"])
+        local_by_id = {item["id"]: item for item in _STATE["runs"]}
+        missing_ids = [rid for rid in run_ids if rid not in local_by_id]
+        remote_by_id: dict[str, dict] = {}
+        if missing_ids:
+            raws = r.mget([f"{prefix}:prune:run:{rid}" for rid in missing_ids])
+            for rid, raw in zip(missing_ids, raws or []):
+                if raw:
+                    remote_by_id[rid] = json.loads(raw)
+        out = []
+        for rid in run_ids:
+            if rid in local_by_id:
+                out.append(local_by_id[rid])
+            elif rid in remote_by_id:
+                out.append(remote_by_id[rid])
+        return out
+    except Exception:
+        return list(_STATE["runs"])
 
 
 def _redis_run_lock_acquire() -> bool:
@@ -7007,8 +8307,7 @@ def _redis_run_lock_release() -> None:
         return
     key = f"{_STATE['redis_prefix']}:prune:running"
     try:
-        if r.get(key) == token:  # never delete a lock another replica owns
-            r.delete(key)
+        r.eval(_REDIS_UNLOCK_LUA, 1, key, token)
     except Exception as e:
         log.warning(f"prune: Redis run lock release failed (expires in {RUN_LOCK_TTL}s): {e}")
 
@@ -7017,23 +8316,39 @@ async def _lock_heartbeat():
     """Refresh both locks every 10 min so a slow throttled pass never outlives
     the 2h TTL/staleness cutoff and loses exclusivity mid-run."""
     key = f"{_STATE['redis_prefix']}:prune:running"
-    while True:
-        await asyncio.sleep(600)
-        token = _RUN_LOCK_TOKEN["value"]
+
+    def _beat(token: Optional[str]) -> None:
         r = _redis()
         if r is not None and token:
             try:
-                if r.get(key) == token:
-                    r.expire(key, RUN_LOCK_TTL)
+                r.eval(_REDIS_EXPIRE_LUA, 1, key, token, RUN_LOCK_TTL)
             except Exception as e:
                 log.debug(f"prune: redis lock heartbeat failed: {e}")
-        try:
-            if PruneLock.LOCK_FILE is not None and PruneLock.LOCK_FILE.exists():
-                data = json.loads(PruneLock.LOCK_FILE.read_text())
-                data["timestamp"] = datetime.utcnow().isoformat()
-                PruneLock.LOCK_FILE.write_text(json.dumps(data))
-        except Exception as e:
-            log.debug(f"prune: file lock heartbeat failed: {e}")
+        with PruneLock._FILE_IO_LOCK:
+            tmp_path = None
+            try:
+                owned_id = PruneLock._OWNED_OPERATION_ID
+                if (
+                    owned_id is not None
+                    and PruneLock.LOCK_FILE is not None
+                    and PruneLock.LOCK_FILE.exists()
+                ):
+                    data = json.loads(PruneLock.LOCK_FILE.read_text())
+                    if data.get("operation_id") == owned_id:
+                        data["timestamp"] = datetime.utcnow().isoformat()
+                        tmp_path = PruneLock.LOCK_FILE.parent / f".prune.lock.{os.getpid()}.hb.tmp"
+                        tmp_path.write_text(json.dumps(data))
+                        os.replace(str(tmp_path), str(PruneLock.LOCK_FILE))
+                        tmp_path = None
+            except Exception as e:
+                log.debug(f"prune: file lock heartbeat failed: {e}")
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+
+    while True:
+        await asyncio.sleep(600)
+        await asyncio.to_thread(_beat, _RUN_LOCK_TOKEN["value"])
 
 
 _file_lock_acquire = PruneLock.acquire
@@ -7210,7 +8525,8 @@ async def _delete_old_chats_paced(
 ) -> int:
     cutoff_time = int(time.time()) - (days * 86400)
     async with get_async_db() as db:
-        conditions = _old_chat_filter(cutoff_time)
+        timer_parent_ids = await _get_timer_parent_chat_ids(db)
+        conditions = _old_chat_filter(cutoff_time, timer_parent_ids)
         if exempt_archived:
             conditions &= or_(Chat.archived == False, Chat.archived == None)
         if exempt_pinned and hasattr(Chat, "pinned"):
@@ -7219,11 +8535,18 @@ async def _delete_old_chats_paced(
             conditions &= Chat.folder_id == None
 
         deleted = 0
-        async for (chat_id,) in stream_rows(db, Chat.id, filter_clause=conditions):
-            if await delete_chat_with_orphan_tags(chat_id, db):
-                deleted += 1
-            await db.commit()  # release the write lock before sleeping
-            await _pace()
+        chat_batch: list[str] = []
+        async for chat_id in _stream_old_chat_ids(db, conditions):
+            chat_batch.append(chat_id)
+            if len(chat_batch) >= 200:
+                deleted += await _delete_chats_batch(db, chat_batch)
+                _prog_tick(len(chat_batch))
+                await _pace(len(chat_batch))
+                chat_batch.clear()
+        if chat_batch:
+            deleted += await _delete_chats_batch(db, chat_batch)
+            _prog_tick(len(chat_batch))
+            await _pace(len(chat_batch))
     if deleted:
         log.info(f"Deleted {deleted} chats idle for {days} days")
     return deleted
@@ -7238,8 +8561,10 @@ async def _pass_chats(v: dict):
     if not PruneLock.acquire():
         log.info("prune: chats pass skipped, prune lock held")
         return
+    _prog_begin("auto")
     try:
         if chat_days is not None:
+            _prog_stage("Deleting old chats")
             await _delete_old_chats_paced(
                 chat_days,
                 v["exempt_archived_chats"],
@@ -7247,10 +8572,12 @@ async def _pass_chats(v: dict):
                 v["exempt_chats_in_folders"],
             )
         if ch_msg_days is not None:
+            _prog_stage("Deleting old channel messages")
             await delete_old_channel_messages(
                 ch_msg_days, v["exempt_pinned_channel_messages"]
             )
     finally:
+        _prog_end()
         PruneLock.release()
 
 
@@ -7262,7 +8589,10 @@ async def _pass_users(v: dict):
     if not PruneLock.acquire():
         log.info("prune: users pass skipped, prune lock held")
         return
+    deleted_users = 0
+    _prog_begin("auto")
     try:
+        _prog_stage("Deleting inactive users")
         deleted_users = await delete_inactive_users(
             inactive_days,
             _make_cleaner(),
@@ -7272,6 +8602,7 @@ async def _pass_users(v: dict):
         if deleted_users:
             _set_full_sweep_pending(True)
     finally:
+        _prog_end()
         PruneLock.release()
     if deleted_users and _claim_full_sweep(v):
         await _pass_pending_full(v)
@@ -7385,12 +8716,14 @@ class _RunLogHandler(logging.Handler):
             pass
 
 
-def _run_summary(run: dict, log_tail: int = 0) -> dict:
+def _run_summary(
+    run: dict, log_tail: int = 0, progress: Optional[dict] = None
+) -> dict:
     out = {k: v for k, v in run.items() if k != "log"}
     out["log_lines"] = len(run["log"])
     out["log"] = run["log"][-log_tail:] if log_tail else run["log"]
-    if run["status"] == "running" and _PROGRESS.get("active"):
-        out["progress"] = dict(_PROGRESS)
+    if run["status"] == "running" and progress:
+        out["progress"] = progress
     return out
 
 
@@ -7409,6 +8742,7 @@ async def _manual_execute(form_data: "PruneDataForm", run: dict, rates: dict = N
     rates = rates or {}
     _PACE["run_rows_per_second"] = rates.get("deletion_rows_per_second")
     _PACE["run_scan_rows_per_second"] = rates.get("scan_rows_per_second")
+    await asyncio.to_thread(_redis_save_run, run)
     try:
         outcome = await run_prune(form_data)
         if outcome.get("ok") and outcome.get("dry_run"):
@@ -7441,6 +8775,7 @@ async def _manual_execute(form_data: "PruneDataForm", run: dict, rates: dict = N
         _PACE["run_scan_rows_per_second"] = None
         log.removeHandler(handler)
         run["finished_at"] = int(time.time())
+        await asyncio.to_thread(_redis_save_run, run)
 
 
 async def _verify_session_or_none(request, response, background_tasks, auth_token):
@@ -7554,21 +8889,30 @@ def mount_routes(app, settings: dict):
 
     @router.get(f"{prefix}/api/status", include_in_schema=False)
     async def status(user=Depends(get_active_admin)):
-        running = _STATE["lock"] is not None and _STATE["lock"].locked()
-        current = next((r for r in _STATE["runs"] if r["status"] == "running"), None)
+        all_runs = await asyncio.to_thread(_redis_list_runs)
+        prog = await asyncio.to_thread(_redis_get_progress)
+        redis_locked = await asyncio.to_thread(_redis_is_locked)
+        running = (
+            (_STATE["lock"] is not None and _STATE["lock"].locked())
+            or redis_locked
+        )
+        current = (
+            next((r for r in all_runs if r["status"] == "running"), None)
+            if running
+            else None
+        )
         return {
             "version": PLUGIN_VERSION,
             "vector_db": str(VECTOR_DB) if VECTOR_DB else None,
             "storage_provider": str(STORAGE_PROVIDER or "local"),
             "running": running,
-            "current": _run_summary(current, log_tail=20) if current else None,
-            # Automatic passes have no run record but still report progress
-            "progress": dict(_PROGRESS) if _PROGRESS.get("active") else None,
+            "current": _run_summary(current, log_tail=20, progress=prog) if current else None,
+            "progress": prog if running else None,
         }
 
-    def _start_manual_run(body: dict, user, dry_run: bool):
+    async def _start_manual_run(body: dict, user, dry_run: bool):
         """Create a run record and launch preview/execute in the background."""
-        if _STATE["lock"] is not None and _STATE["lock"].locked():
+        if (_STATE["lock"] is not None and _STATE["lock"].locked()) or await asyncio.to_thread(_redis_is_locked):
             return JSONResponse(
                 status_code=409,
                 content={"ok": False, "error": "A prune pass is already in progress"},
@@ -7580,7 +8924,13 @@ def mount_routes(app, settings: dict):
         }
         sanitized.pop("deletion_rows_per_second", None)
         sanitized.pop("scan_rows_per_second", None)
-        form_data = PruneDataForm(**{**sanitized, "dry_run": dry_run})
+        try:
+            form_data = PruneDataForm(**{**sanitized, "dry_run": dry_run})
+        except ValidationError as e:
+            return JSONResponse(
+                status_code=422,
+                content={"ok": False, "error": f"Invalid prune options: {e.errors()[0].get('msg', str(e))}"},
+            )
         run = {
             "id": str(uuid.uuid4())[:8],
             "mode": "preview" if dry_run else "manual",
@@ -7594,11 +8944,15 @@ def mount_routes(app, settings: dict):
         }
         _STATE["runs"].insert(0, run)
         del _STATE["runs"][MAX_RUNS_KEPT:]
+        await asyncio.to_thread(_redis_save_run, run)
 
         def on_skip():
             run["status"] = "failed"
             run["finished_at"] = int(time.time())
             run["result"] = {"ok": False, "error": "another pass won the start race"}
+            task = asyncio.create_task(asyncio.to_thread(_redis_save_run, run))
+            _STATE["tasks"].add(task)
+            task.add_done_callback(_STATE["tasks"].discard)
 
         _spawn(
             f"{run['mode']}-{run['id']}",
@@ -7617,7 +8971,7 @@ def mount_routes(app, settings: dict):
                 status_code=403,
                 content={"ok": False, "error": "Bearer token required"},
             )
-        return _start_manual_run(body, user, dry_run=True)
+        return await _start_manual_run(body, user, dry_run=True)
 
     @router.post(f"{prefix}/api/execute", include_in_schema=False)
     async def execute(request: Request, body: dict, user=Depends(get_active_admin)):
@@ -7628,7 +8982,7 @@ def mount_routes(app, settings: dict):
                 status_code=403,
                 content={"ok": False, "error": "Bearer token required"},
             )
-        return _start_manual_run(body, user, dry_run=False)
+        return await _start_manual_run(body, user, dry_run=False)
 
     @router.get(f"{prefix}/api/runs/{{run_id}}/details", include_in_schema=False)
     async def preview_details(
@@ -7645,7 +8999,7 @@ def mount_routes(app, settings: dict):
             return JSONResponse(
                 status_code=403, content={"error": "Bearer token required"}
             )
-        run = next((item for item in _STATE["runs"] if item["id"] == run_id), None)
+        run = await asyncio.to_thread(_redis_load_run, run_id)
         if run is None or run["mode"] != "preview" or run["status"] != "done":
             return JSONResponse(status_code=404, content={"error": "Preview not found"})
         try:
@@ -7669,7 +9023,7 @@ def mount_routes(app, settings: dict):
             return JSONResponse(
                 status_code=403, content={"ok": False, "error": "Bearer token required"}
             )
-        run = next((item for item in _STATE["runs"] if item["id"] == run_id), None)
+        run = await asyncio.to_thread(_redis_load_run, run_id)
         if run is None:
             return JSONResponse(
                 status_code=404, content={"ok": False, "error": "not found"}
@@ -7677,23 +9031,25 @@ def mount_routes(app, settings: dict):
         if run["status"] != "running":
             # Already finished; nothing to stop. Not an error.
             return {"ok": True, "run_id": run_id, "status": run["status"]}
-        # One manual run holds the lock at a time, so this only signals that run.
-        # The pass stops at its next batch/stage checkpoint and marks itself
-        # cancelled; already-committed deletions are kept.
-        run["cancel_requested"] = True
-        _CANCEL["active"] = True
+        if _STATE["lock"] is not None and _STATE["lock"].locked():
+            run["cancel_requested"] = True
+            _CANCEL["active"] = True
+        await asyncio.to_thread(_redis_set_cancel, True)
         log.info(f"prune: cancel requested for {run['mode']} run {run_id} by {user.email}")
         return {"ok": True, "run_id": run_id, "status": "cancelling"}
 
     @router.get(f"{prefix}/api/runs", include_in_schema=False)
     async def runs(user=Depends(get_active_admin)):
-        return {"runs": [_run_summary(r, log_tail=5) for r in _STATE["runs"]]}
+        all_runs = await asyncio.to_thread(_redis_list_runs)
+        prog = await asyncio.to_thread(_redis_get_progress)
+        return {"runs": [_run_summary(r, log_tail=5, progress=prog) for r in all_runs]}
 
     @router.get(f"{prefix}/api/runs/{{run_id}}", include_in_schema=False)
     async def run_detail(run_id: str, user=Depends(get_active_admin)):
-        for r in _STATE["runs"]:
-            if r["id"] == run_id:
-                return _run_summary(r, log_tail=1000)
+        r = await asyncio.to_thread(_redis_load_run, run_id)
+        if r is not None:
+            prog = await asyncio.to_thread(_redis_get_progress) if r["status"] == "running" else None
+            return _run_summary(r, log_tail=1000, progress=prog)
         return JSONResponse(status_code=404, content={"ok": False, "error": "not found"})
 
     before = len(app.router.routes)
@@ -7808,7 +9164,7 @@ class Event:
         )
         delete_stale_knowledge_base_chunks: bool = Field(
             default=True,
-            description="Delete embeddings of files a knowledge base no longer lists (left behind by a deleted folder, a bug or a crashed removal), so retrieval stops citing those files. Files touched inside the grace window are skipped, so keep the window above 0 while files get added. Chroma and PGVector read only metadata; Milvus and Qdrant load each knowledge base's chunks during the check.",
+            description="Delete embeddings of files a knowledge base no longer lists (left behind by a deleted folder, a bug or a crashed removal), so retrieval stops citing those files. Files touched inside the grace window are skipped, so keep the window above 0 while files get added. Chroma, PGVector, Milvus and Qdrant read only metadata/file IDs during the check.",
         )
         delete_orphaned_memories: bool = Field(
             default=False,
@@ -7932,18 +9288,14 @@ class Event:
         _PACE["rows_per_second"] = max(0, int(v["deletion_rows_per_second"] or 0))
         _PACE["scan_rows_per_second"] = max(0, int(v.get("scan_rows_per_second") or 0))
         name = __event_name__ or ""
-        _STATE["function_id"] = __id__
+        if __id__:
+            _STATE["function_id"] = __id__
 
         if name == "system.startup.completed":
             self._init(__app__, v)
-            # Boot-time full sweep. The boot claim dedupes simultaneous replica
-            # boots; with an interval configured the sweep ALSO requires the
-            # interval claim, so rolling deploys and crash-looping workers
-            # cannot re-sweep the whole database every restart. Interval 0 =
-            # startup-only mode: sweep on every boot.
-            if v["enable_automatic_deletion"] and _claim("full-sweep-boot", 600):
+            if v["enable_automatic_deletion"] and await asyncio.to_thread(_claim, "full-sweep-boot", 600):
                 interval_hours = int(v["full_sweep_interval_hours"] or 0)
-                if interval_hours == 0 or _claim("full-sweep", _full_sweep_ttl(v)):
+                if interval_hours == 0 or await asyncio.to_thread(_claim, "full-sweep", _full_sweep_ttl(v)):
                     _spawn(
                         "startup-full",
                         lambda: _pass_full(v),
@@ -7984,7 +9336,7 @@ class Event:
                     _days(v["chat_max_age_days"]) is not None
                     or _days(v["channel_message_max_age_days"]) is not None
                 )
-                and _claim("chats", cooldown)
+                and await asyncio.to_thread(_claim, "chats", cooldown)
             ):
                 _spawn_targeted_pass(v, "chats", lambda: _pass_chats(v))
 
@@ -7992,7 +9344,7 @@ class Event:
             if (
                 cooldown_minutes > 0
                 and _days(v["inactive_user_days"]) is not None
-                and _claim("users", cooldown)
+                and await asyncio.to_thread(_claim, "users", cooldown)
             ):
                 _spawn_targeted_pass(v, "users", lambda: _pass_users(v))
 
@@ -8002,7 +9354,7 @@ class Event:
             "file.all_deleted",
             "file.deleted_all",
         ):
-            if event.get("source") != "prune" and _claim_full_sweep(v):
+            if event.get("source") != "prune" and await asyncio.to_thread(_claim_full_sweep, v):
                 _spawn(
                     "full",
                     lambda: _pass_full(v),
