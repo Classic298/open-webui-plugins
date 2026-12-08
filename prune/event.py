@@ -7,6 +7,7 @@ version: 0.12.3
 required_open_webui_version: 0.14.0
 description: Automatic, throttled database and storage cleanup. Configure retention via Valves (0 = disabled); pruning runs event-driven on one worker only, slowly, so a live instance stays responsive.
 """
+
 # Single-file Event function port of https://github.com/Classic298/prune-open-webui.
 # Sections below are copied from that repo (prune_models / prune_core /
 # prune_operations / standalone_prune) with the import shim replaced by direct
@@ -157,7 +158,6 @@ def _prog_tick(n=1, total=None):
 def _prog_end():
     _PROGRESS["active"] = False
     _schedule_progress_sync(force=True)
-
 
 
 # ============================================================================
@@ -538,7 +538,9 @@ def collect_file_ids_from_text(
     elif not isinstance(text_val, str):
         text_val = str(text_val)
     if '"collection_name"' in text_val:
-        hash_based_collections.update(HASH_BASED_COLLECTION_REF_PATTERN.findall(text_val))
+        hash_based_collections.update(
+            HASH_BASED_COLLECTION_REF_PATTERN.findall(text_val)
+        )
     if valid_ids and len(text_val) >= 36 and "-" in text_val:
         out.update(valid_ids.intersection(UUID_ANYWHERE_PATTERN.findall(text_val)))
     # A non-UUID id with special chars stores escaped in json, raw in jsonb; match
@@ -763,7 +765,9 @@ class VectorDatabaseCleaner(ABC):
                 present[kb_id] = self._collection_file_ids(kb_id)
             return present
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for kb_id, file_ids in zip(to_probe, pool.map(self._collection_file_ids, to_probe)):
+            for kb_id, file_ids in zip(
+                to_probe, pool.map(self._collection_file_ids, to_probe)
+            ):
                 _raise_if_cancelled()
                 _prog_tick()
                 present[kb_id] = file_ids
@@ -783,7 +787,9 @@ class VectorDatabaseCleaner(ABC):
                     client.delete(collection_name=kb_id, filter={"file_id": file_id})
                     deleted += 1
                 except Exception as e:
-                    log.debug(f"Failed to delete stale chunks of {file_id} in {kb_id}: {e}")
+                    log.debug(
+                        f"Failed to delete stale chunks of {file_id} in {kb_id}: {e}"
+                    )
         return deleted
 
     # ── Memories (per-user 'user-memory-{uid}' collections) ──
@@ -824,9 +830,7 @@ class VectorDatabaseCleaner(ABC):
     # shared SQLAlchemy session) set this to 1 to stay sequential.
     _MEMORY_PROBE_WORKERS = 8
 
-    def _present_memory_ids_by_user(
-        self, uids: "list"
-    ) -> Optional[dict]:
+    def _present_memory_ids_by_user(self, uids: "list") -> Optional[dict]:
         """Bulk-fetch {uid: {present point id, ...}} for user memory collections.
 
         Returns None when the backend has no bulk path, signalling the caller to
@@ -908,7 +912,9 @@ class VectorDatabaseCleaner(ABC):
         return total
 
     def cleanup_orphaned_memories(
-        self, user_ids: Set[str], load_memory_ids: Callable[[Set[str]], dict[str, Set[str]]]
+        self,
+        user_ids: Set[str],
+        load_memory_ids: Callable[[Set[str]], dict[str, Set[str]]],
     ) -> int:
         """Delete memories whose database row no longer exists, per active user."""
         client = getattr(self, "vector_db_client", None)
@@ -1053,7 +1059,9 @@ class ChromaDatabaseCleaner(VectorDatabaseCleaner):
             except PruneCancelled:
                 raise
             except Exception:
-                deleted += super().delete_kb_file_chunks({kb_id: file_list[batch_start:]})
+                deleted += super().delete_kb_file_chunks(
+                    {kb_id: file_list[batch_start:]}
+                )
         return deleted
 
     def count_orphaned_collections(
@@ -1154,7 +1162,9 @@ class ChromaDatabaseCleaner(VectorDatabaseCleaner):
                 if isinstance(e, PermissionError) or getattr(e, "winerror", None) == 32:
                     # Windows: the running server still holds the mmap; the
                     # mapping is gone, a sweep after the next restart reclaims it
-                    log.info(f"Deferred locked ChromaDB directory {label} (reclaimed after restart)")
+                    log.info(
+                        f"Deferred locked ChromaDB directory {label} (reclaimed after restart)"
+                    )
                 else:
                     errors.append(f"Failed to delete directory {label}: {e}")
                     log.error(errors[-1])
@@ -1173,9 +1183,13 @@ class ChromaDatabaseCleaner(VectorDatabaseCleaner):
                 if dir_uuid in self.deleted_segment_dirs:
                     rmtree_or_defer(collection_dir, f"(deleted collection) {dir_uuid}")
                 elif collection_name is None:
-                    deleted_count += rmtree_or_defer(collection_dir, f"(no mapping) {dir_uuid}")
+                    deleted_count += rmtree_or_defer(
+                        collection_dir, f"(no mapping) {dir_uuid}"
+                    )
                 elif collection_name not in expected_collections:
-                    deleted_count += rmtree_or_defer(collection_dir, f"{collection_name} ({dir_uuid})")
+                    deleted_count += rmtree_or_defer(
+                        collection_dir, f"{collection_name} ({dir_uuid})"
+                    )
                 else:
                     log.debug(
                         f"Keeping expected collection: {collection_name} ({dir_uuid})"
@@ -1304,13 +1318,11 @@ class ChromaDatabaseCleaner(VectorDatabaseCleaner):
         try:
             with sqlite3.connect(str(self.chroma_db_path)) as conn:
                 conn.execute("DROP TABLE IF EXISTS _orphaned_emb_ids")
-                conn.execute(
-                    """
+                conn.execute("""
                     CREATE TEMP TABLE _orphaned_emb_ids AS
                     SELECT id FROM embeddings
                     WHERE segment_id NOT IN (SELECT id FROM segments)
-                """
-                )
+                """)
                 orphaned_embeddings = conn.execute(
                     "SELECT COUNT(*) FROM _orphaned_emb_ids"
                 ).fetchone()[0]
@@ -1325,62 +1337,50 @@ class ChromaDatabaseCleaner(VectorDatabaseCleaner):
                 )
 
                 # Full-text rows are keyed by embedding id
-                cursor = conn.execute(
-                    """
+                cursor = conn.execute("""
                     DELETE FROM embedding_fulltext_search
                     WHERE rowid IN (SELECT id FROM _orphaned_emb_ids)
-                """
-                )
+                """)
                 fts_deleted = cursor.rowcount
                 cleaned_records += fts_deleted
 
                 # Delete orphaned embedding_metadata (child records)
-                cursor = conn.execute(
-                    """
+                cursor = conn.execute("""
                     DELETE FROM embedding_metadata
                     WHERE id IN (SELECT id FROM _orphaned_emb_ids)
-                """
-                )
+                """)
                 metadata_deleted = cursor.rowcount
                 cleaned_records += metadata_deleted
 
                 # Delete orphaned embeddings
-                cursor = conn.execute(
-                    """
+                cursor = conn.execute("""
                     DELETE FROM embeddings
                     WHERE id IN (SELECT id FROM _orphaned_emb_ids)
-                """
-                )
+                """)
                 embeddings_deleted = cursor.rowcount
                 cleaned_records += embeddings_deleted
                 conn.execute("DROP TABLE IF EXISTS _orphaned_emb_ids")
 
                 # Clean up orphaned collection and segment metadata
-                cursor = conn.execute(
-                    """
+                cursor = conn.execute("""
                     DELETE FROM collection_metadata
                     WHERE collection_id NOT IN (SELECT id FROM collections)
-                """
-                )
+                """)
                 collection_meta_deleted = cursor.rowcount
                 cleaned_records += collection_meta_deleted
 
-                cursor = conn.execute(
-                    """
+                cursor = conn.execute("""
                     DELETE FROM segment_metadata
                     WHERE segment_id NOT IN (SELECT id FROM segments)
-                """
-                )
+                """)
                 segment_meta_deleted = cursor.rowcount
                 cleaned_records += segment_meta_deleted
 
                 # Clean up orphaned max_seq_id records
-                cursor = conn.execute(
-                    """
+                cursor = conn.execute("""
                     DELETE FROM max_seq_id
                     WHERE segment_id NOT IN (SELECT id FROM segments)
-                """
-                )
+                """)
                 seq_id_deleted = cursor.rowcount
                 cleaned_records += seq_id_deleted
 
@@ -1469,9 +1469,7 @@ class RemoteChromaDatabaseCleaner(ChromaDatabaseCleaner):
         for collection_name in orphaned_collections:
             _prog_tick()
             try:
-                self.vector_db_client.delete_collection(
-                    collection_name=collection_name
-                )
+                self.vector_db_client.delete_collection(collection_name=collection_name)
                 deleted_count += 1
                 log.info(f"Deleted orphaned ChromaDB collection: {collection_name}")
             except Exception as e:
@@ -1596,13 +1594,11 @@ class PGVectorDatabaseCleaner(VectorDatabaseCleaner):
                 if self.session:
                     log.debug("Cleaning orphaned chunks from active KB collections")
                     # Index-only eligible scan on idx_document_chunk_file_id (collection_name, vmetadata->>'file_id')
-                    pair_rows = self.session.execute(
-                        text("""
+                    pair_rows = self.session.execute(text("""
                         SELECT DISTINCT collection_name, vmetadata->>'file_id' AS file_id
                         FROM document_chunk
                         WHERE vmetadata->>'file_id' IS NOT NULL
-                    """)
-                    ).fetchall()
+                    """)).fetchall()
                     self.session.rollback()
                     # Reread after listing the chunks: a file embedded since keeps them
                     active_file_ids, _, _ = load_active_ids()
@@ -1840,8 +1836,12 @@ class PGVectorDatabaseCleaner(VectorDatabaseCleaner):
                 raise
             except Exception as e:
                 self.session.rollback()
-                log.debug(f"PGVector batched stale chunk delete failed for {kb_id}, falling back: {e}")
-                deleted += super().delete_kb_file_chunks({kb_id: file_list[batch_start:]})
+                log.debug(
+                    f"PGVector batched stale chunk delete failed for {kb_id}, falling back: {e}"
+                )
+                deleted += super().delete_kb_file_chunks(
+                    {kb_id: file_list[batch_start:]}
+                )
         return deleted
 
     def _present_memory_ids_by_user(self, uids: "list") -> Optional[dict]:
@@ -1882,9 +1882,7 @@ class PGVectorDatabaseCleaner(VectorDatabaseCleaner):
         except Exception as e:
             if self.session:
                 self.session.rollback()
-            log.debug(
-                f"PGVector bulk memory id scan failed, using per-user probe: {e}"
-            )
+            log.debug(f"PGVector bulk memory id scan failed, using per-user probe: {e}")
             return None
 
         return present
@@ -2211,7 +2209,9 @@ class MilvusMultitenancyDatabaseCleaner(VectorDatabaseCleaner):
 
             # Import pymilvus utilities
             for shared_collection_name in self.shared_collections:
-                if self._skip_shared_collection(shared_collection_name, active_user_ids):
+                if self._skip_shared_collection(
+                    shared_collection_name, active_user_ids
+                ):
                     continue
                 if not utility.has_collection(shared_collection_name):
                     continue
@@ -3468,7 +3468,11 @@ async def _count_rows(db, table, filter_clause=None) -> Optional[int]:
     if not _PROGRESS.get("active"):
         return None
     try:
-        if filter_clause is None and db.bind is not None and "postgresql" in str(db.bind.url):
+        if (
+            filter_clause is None
+            and db.bind is not None
+            and "postgresql" in str(db.bind.url)
+        ):
             table_name = getattr(table, "__tablename__", None)
             if table_name:
                 est = (
@@ -3587,7 +3591,6 @@ except ImportError:
     VECTOR_DB = None
 from open_webui.retrieval.vector.main import VectorDBBase
 
-
 try:
     # The slim image creates its vector client on first use, after this module loads
     from open_webui.retrieval.vector.factory import get_vector_db_client
@@ -3611,9 +3614,9 @@ def get_sync_engine():
     return engine
 
 
-
 async def get_all_user_ids() -> Set[str]:
     """Return all user ids via PK-only scan (avoids full User ORM + avatar/JSON deserialization)."""
+
     async def _scan():
         async with get_async_db_context() as db:
             return {str(uid) async for (uid,) in stream_rows(db, User.id)}
@@ -3623,6 +3626,7 @@ async def get_all_user_ids() -> Set[str]:
 
 async def get_user_activity_rows() -> list[tuple[str, Optional[str], Optional[int]]]:
     """Return [(id, role, last_active_at)] without loading avatars or JSON columns."""
+
     async def _scan():
         async with get_async_db_context() as db:
             return [
@@ -3637,6 +3641,7 @@ async def get_user_activity_rows() -> list[tuple[str, Optional[str], Optional[in
 
 async def get_first_user_id() -> Optional[str]:
     """Return the primary admin id (earliest user), matching Open WebUI's delete guard."""
+
     async def _query():
         async with get_async_db_context() as db:
             uid = (
@@ -3947,11 +3952,31 @@ def _needed_shared_resource_types(form_data: PruneDataForm) -> list[str]:
     """Resource types whose shared-exemption grants this pass needs to inspect."""
     needed = []
     for rtype, enabled_flag, exempt_flag in (
-        ("knowledge", form_data.delete_orphaned_knowledge_bases, getattr(form_data, "exempt_shared_orphaned_knowledge_bases", True)),
-        ("model", form_data.delete_orphaned_models, getattr(form_data, "exempt_shared_orphaned_models", True)),
-        ("prompt", form_data.delete_orphaned_prompts, getattr(form_data, "exempt_shared_orphaned_prompts", True)),
-        ("tool", form_data.delete_orphaned_tools, getattr(form_data, "exempt_shared_orphaned_tools", True)),
-        ("skill", form_data.delete_orphaned_skills, getattr(form_data, "exempt_shared_orphaned_skills", True)),
+        (
+            "knowledge",
+            form_data.delete_orphaned_knowledge_bases,
+            getattr(form_data, "exempt_shared_orphaned_knowledge_bases", True),
+        ),
+        (
+            "model",
+            form_data.delete_orphaned_models,
+            getattr(form_data, "exempt_shared_orphaned_models", True),
+        ),
+        (
+            "prompt",
+            form_data.delete_orphaned_prompts,
+            getattr(form_data, "exempt_shared_orphaned_prompts", True),
+        ),
+        (
+            "tool",
+            form_data.delete_orphaned_tools,
+            getattr(form_data, "exempt_shared_orphaned_tools", True),
+        ),
+        (
+            "skill",
+            form_data.delete_orphaned_skills,
+            getattr(form_data, "exempt_shared_orphaned_skills", True),
+        ),
     ):
         if enabled_flag and exempt_flag:
             needed.append(rtype)
@@ -3973,9 +3998,7 @@ def _blocking_on_loop(coroutine_function: Callable[..., Any]) -> Callable[..., A
     ).result()
 
 
-async def _linked_file_ids_in_batch(
-    db: AsyncSession, file_ids: list[str]
-) -> Set[str]:
+async def _linked_file_ids_in_batch(db: AsyncSession, file_ids: list[str]) -> Set[str]:
     """Return the subset of file_ids linked by a chat, knowledge base or channel right now."""
     if not file_ids:
         return set()
@@ -4012,6 +4035,7 @@ async def _owner_is_gone(
     if owner_id in active_user_ids:
         return False
     if owner_id not in owner_checks:
+
         async def _exists():
             async with get_async_db_context(db) as session:
                 row = (
@@ -4059,7 +4083,9 @@ async def get_recent_file_ids(grace_hours: int) -> Set[str]:
     async with get_async_db_context() as db:
         _prog_stage("Scanning recently touched files", await _count_rows(db, File))
         recent = set()
-        async for (fid,) in stream_rows(db, File.id, filter_clause=File.updated_at > grace_cutoff):
+        async for (fid,) in stream_rows(
+            db, File.id, filter_clause=File.updated_at > grace_cutoff
+        ):
             _prog_tick()
             recent.add(str(fid))
         return recent
@@ -4310,7 +4336,9 @@ async def _get_timer_parent_chat_ids(db: AsyncSession) -> Optional[Set[str]]:
                 parent_ids.add(str(meta["parent_chat_id"]))
         return parent_ids
     except Exception as e:
-        log.warning(f"Error loading timer parent chats, falling back to SQL subquery: {e}")
+        log.warning(
+            f"Error loading timer parent chats, falling back to SQL subquery: {e}"
+        )
         return None
 
 
@@ -4335,7 +4363,9 @@ async def _delete_chats_batch(db: AsyncSession, chat_ids: list[str]) -> int:
         if delete_resource_comments is not None:
             try:
                 async with db.begin_nested():
-                    recipients = await delete_resource_comments("chat", id_subquery, db=db)
+                    recipients = await delete_resource_comments(
+                        "chat", id_subquery, db=db
+                    )
             except _TABLE_MISSING_ERRORS as e:
                 if not _is_table_missing_error(e):
                     raise
@@ -4451,7 +4481,9 @@ def _not_deleted_by_age_rules(
     kb_days = form_data.delete_knowledge_bases_older_than_days or 0
     if table is Chat and form_data.days is not None:
         conditions = [
-            _old_chat_filter(int(time.time()) - form_data.days * 86400, timer_parent_ids)
+            _old_chat_filter(
+                int(time.time()) - form_data.days * 86400, timer_parent_ids
+            )
         ]
         if form_data.exempt_archived_chats:
             conditions.append(or_(Chat.archived == False, Chat.archived == None))
@@ -4583,9 +4615,7 @@ async def delete_old_knowledge_bases(
                 _prog_tick()
                 try:
                     if vector_cleaner is not None:
-                        await asyncio.to_thread(
-                            vector_cleaner.delete_collection, kb_id
-                        )
+                        await asyncio.to_thread(vector_cleaner.delete_collection, kb_id)
                 except Exception as e:
                     log.warning(
                         f"Failed to delete vector collection for KB {kb_id}: {e}"
@@ -4603,9 +4633,7 @@ async def delete_old_knowledge_bases(
         # collection (mirrors Open WebUI's own KB deletion). Best-effort.
         try:
             if vector_cleaner is not None:
-                await asyncio.to_thread(
-                    vector_cleaner.delete_kb_metadata, deleted_ids
-                )
+                await asyncio.to_thread(vector_cleaner.delete_kb_metadata, deleted_ids)
         except Exception as e:
             log.warning(f"Failed to delete KB metadata embeddings: {e}")
         log.info(
@@ -4700,9 +4728,11 @@ async def count_orphaned_records(
                 )
             else:
                 orphaned_file_count = 0
-                grace_cutoff = int(time.time()) - max(
-                    0, int(getattr(form_data, "orphan_file_grace_hours", 0) or 0)
-                ) * 3600
+                grace_cutoff = (
+                    int(time.time())
+                    - max(0, int(getattr(form_data, "orphan_file_grace_hours", 0) or 0))
+                    * 3600
+                )
                 async for (fid,) in stream_rows(
                     db,
                     File.id,
@@ -4797,7 +4827,11 @@ async def count_orphaned_records(
             if form_data.delete_orphaned_folders:
                 _shared_exempt["folders"] = preserved_folder_ids
 
-            if form_data.delete_orphaned_chats and form_data.days is not None and timer_parent_ids is None:
+            if (
+                form_data.delete_orphaned_chats
+                and form_data.days is not None
+                and timer_parent_ids is None
+            ):
                 timer_parent_ids = await _get_timer_parent_chat_ids(db)
 
             orphan_folder_ids = set()
@@ -4981,7 +5015,9 @@ async def delete_orphaned_chat_messages() -> int:
     """Delete chat_message rows whose parent chat no longer exists (bounded streaming batches)."""
     try:
         async with get_async_db_context() as db:
-            orphan_filter = ~select(Chat.id).where(Chat.id == ChatMessage.chat_id).exists()
+            orphan_filter = (
+                ~select(Chat.id).where(Chat.id == ChatMessage.chat_id).exists()
+            )
             deleted = 0
             batch: list = []
             async for (cm_id,) in stream_rows(
@@ -5215,7 +5251,10 @@ async def delete_orphaned_channels(active_user_ids: Set[str]) -> int:
 
                 msg_batch: list = []
                 async for (msg_id,) in stream_rows(
-                    db, Message.id, filter_clause=Message.channel_id.in_(batch), batch_size=500
+                    db,
+                    Message.id,
+                    filter_clause=Message.channel_id.in_(batch),
+                    batch_size=500,
                 ):
                     msg_batch.append(msg_id)
                     if len(msg_batch) >= 500:
@@ -5289,7 +5328,9 @@ def _within_grace(
         return False
     if modified_at is None:
         return True
-    cutoff = grace_cutoff if grace_cutoff is not None else time.time() - grace_hours * 3600
+    cutoff = (
+        grace_cutoff if grace_cutoff is not None else time.time() - grace_hours * 3600
+    )
     return modified_at > cutoff
 
 
@@ -5418,7 +5459,9 @@ async def count_orphaned_uploads(
 
     def _count() -> int:
         n = 0
-        for ref, name, _size, modified_at in iter_storage_objects(skip_names=active_paths):
+        for ref, name, _size, modified_at in iter_storage_objects(
+            skip_names=active_paths
+        ):
             _prog_tick()
             if ref in active_paths or name in active_paths:
                 continue
@@ -5502,7 +5545,9 @@ async def get_preview_detail_page(
     page_size = 100 if page_size == 100 else 50
     start = (page - 1) * page_size
 
-    resume_after = _DETAIL_CURSORS.get((run_id, category, page, page_size)) if page > 1 else None
+    resume_after = (
+        _DETAIL_CURSORS.get((run_id, category, page, page_size)) if page > 1 else None
+    )
     skip = 0 if resume_after is not None else start
 
     def remember_next_cursor(last_pk):
@@ -5569,7 +5614,9 @@ async def get_preview_detail_page(
         shared_exempt=True,
         label_column=None,
     ):
-        active_user_ids, exempt_ids = await liveness_sets(shared_resource_type, shared_exempt)
+        active_user_ids, exempt_ids = await liveness_sets(
+            shared_resource_type, shared_exempt
+        )
         resume_clause = model.id > resume_after if resume_after is not None else true()
         async with get_async_db_context() as db:
             timer_parent_ids = (
@@ -5608,7 +5655,9 @@ async def get_preview_detail_page(
         if not form_data.delete_inactive_users_days:
             items = []
         else:
-            cutoff_time = int(time.time()) - form_data.delete_inactive_users_days * 86400
+            cutoff_time = (
+                int(time.time()) - form_data.delete_inactive_users_days * 86400
+            )
             primary_admin_id = await get_first_user_id()
             conditions = _inactive_user_sql_conditions(
                 cutoff_time,
@@ -5617,7 +5666,9 @@ async def get_preview_detail_page(
                 primary_admin_id=primary_admin_id,
             )
             rows = await page_query(
-                select(User.id, User.email, User.name, User.role).where(and_(*conditions)),
+                select(User.id, User.email, User.name, User.role).where(
+                    and_(*conditions)
+                ),
                 User.id,
             )
             items = [
@@ -5647,41 +5698,103 @@ async def get_preview_detail_page(
                 Chat.id,
             )
             items = [
-                {"id": str(row[0]), "owner": str(row[1]), "title": row[2] or "(untitled)"}
+                {
+                    "id": str(row[0]),
+                    "owner": str(row[1]),
+                    "title": row[2] or "(untitled)",
+                }
                 for row in rows
             ]
     elif category == "old_knowledge_bases":
         if not form_data.delete_knowledge_bases_older_than_days:
             items = []
         else:
-            cutoff_time = int(time.time()) - form_data.delete_knowledge_bases_older_than_days * 86400
+            cutoff_time = (
+                int(time.time())
+                - form_data.delete_knowledge_bases_older_than_days * 86400
+            )
             rows = await page_query(
                 select(Knowledge.id, Knowledge.user_id, Knowledge.name).where(
-                    _knowledge_age_column(form_data.knowledge_bases_age_field) < cutoff_time
+                    _knowledge_age_column(form_data.knowledge_bases_age_field)
+                    < cutoff_time
                 ),
                 Knowledge.id,
             )
             items = [
-                {"id": str(row[0]), "owner": str(row[1]), "title": row[2] or "(unnamed)"}
+                {
+                    "id": str(row[0]),
+                    "owner": str(row[1]),
+                    "title": row[2] or "(unnamed)",
+                }
                 for row in rows
             ]
     elif category in {
-        "orphaned_chats", "orphaned_tools", "orphaned_functions", "orphaned_prompts",
-        "orphaned_knowledge_bases", "orphaned_models", "orphaned_notes", "orphaned_skills",
+        "orphaned_chats",
+        "orphaned_tools",
+        "orphaned_functions",
+        "orphaned_prompts",
+        "orphaned_knowledge_bases",
+        "orphaned_models",
+        "orphaned_notes",
+        "orphaned_skills",
         "orphaned_folders",
     }:
         model_map = {
             "orphaned_chats": (Chat, Chat.user_id, None, True, Chat.title),
-            "orphaned_tools": (Tool, Tool.user_id, "tool", form_data.exempt_shared_orphaned_tools, None),
+            "orphaned_tools": (
+                Tool,
+                Tool.user_id,
+                "tool",
+                form_data.exempt_shared_orphaned_tools,
+                None,
+            ),
             "orphaned_functions": (Function, Function.user_id, None, True, None),
-            "orphaned_prompts": (Prompt, Prompt.user_id, "prompt", form_data.exempt_shared_orphaned_prompts, None),
-            "orphaned_knowledge_bases": (Knowledge, Knowledge.user_id, "knowledge", form_data.exempt_shared_orphaned_knowledge_bases, Knowledge.name),
-            "orphaned_models": (Model, Model.user_id, "model", form_data.exempt_shared_orphaned_models, None),
-            "orphaned_notes": (Note, Note.user_id, "note", form_data.exempt_shared_orphaned_notes, None),
-            "orphaned_skills": (Skill, Skill.user_id, "skill", form_data.exempt_shared_orphaned_skills, None),
-            "orphaned_folders": (Folder, Folder.user_id, "folder", form_data.exempt_shared_orphaned_folders, None),
+            "orphaned_prompts": (
+                Prompt,
+                Prompt.user_id,
+                "prompt",
+                form_data.exempt_shared_orphaned_prompts,
+                None,
+            ),
+            "orphaned_knowledge_bases": (
+                Knowledge,
+                Knowledge.user_id,
+                "knowledge",
+                form_data.exempt_shared_orphaned_knowledge_bases,
+                Knowledge.name,
+            ),
+            "orphaned_models": (
+                Model,
+                Model.user_id,
+                "model",
+                form_data.exempt_shared_orphaned_models,
+                None,
+            ),
+            "orphaned_notes": (
+                Note,
+                Note.user_id,
+                "note",
+                form_data.exempt_shared_orphaned_notes,
+                None,
+            ),
+            "orphaned_skills": (
+                Skill,
+                Skill.user_id,
+                "skill",
+                form_data.exempt_shared_orphaned_skills,
+                None,
+            ),
+            "orphaned_folders": (
+                Folder,
+                Folder.user_id,
+                "folder",
+                form_data.exempt_shared_orphaned_folders,
+                None,
+            ),
         }
-        model, owner_column, shared_type, shared_exempt, label_column = model_map[category]
+        model, owner_column, shared_type, shared_exempt, label_column = model_map[
+            category
+        ]
         items = await owned_rows(
             model, owner_column, shared_type, shared_exempt, label_column
         )
@@ -5697,10 +5810,14 @@ async def get_preview_detail_page(
         if form_data.channel_message_max_age_days is None or Message is None:
             items = []
         else:
-            cutoff_ns = (int(time.time()) - form_data.channel_message_max_age_days * 86400) * 1_000_000_000
+            cutoff_ns = (
+                int(time.time()) - form_data.channel_message_max_age_days * 86400
+            ) * 1_000_000_000
             rows = await page_query(
                 select(Message.id, Message.channel_id).where(
-                    _old_channel_message_filter(cutoff_ns, form_data.exempt_pinned_channel_messages)
+                    _old_channel_message_filter(
+                        cutoff_ns, form_data.exempt_pinned_channel_messages
+                    )
                 ),
                 Message.id,
             )
@@ -5727,33 +5844,55 @@ async def get_preview_detail_page(
                         all_automation_ids.add(automation_id)
                         if str(owner_id) not in active_user_ids:
                             orphaned_automation_ids.add(automation_id)
-                _detail_sets_put(run_id, category, (all_automation_ids, orphaned_automation_ids))
+                _detail_sets_put(
+                    run_id, category, (all_automation_ids, orphaned_automation_ids)
+                )
             else:
                 all_automation_ids, orphaned_automation_ids = automation_sets
             async with get_async_db_context() as db:
                 if category == "orphaned_automations":
-                    resume_clause = Automation.id > resume_after if resume_after is not None else None
+                    resume_clause = (
+                        Automation.id > resume_after
+                        if resume_after is not None
+                        else None
+                    )
 
                     async def matching_rows():
                         async for automation_id, owner_id in stream_rows(
-                            db, Automation.id, Automation.user_id, filter_clause=resume_clause
+                            db,
+                            Automation.id,
+                            Automation.user_id,
+                            filter_clause=resume_clause,
                         ):
                             if automation_id in orphaned_automation_ids:
-                                yield automation_id, {"id": str(automation_id), "owner": str(owner_id)}
+                                yield automation_id, {
+                                    "id": str(automation_id),
+                                    "owner": str(owner_id),
+                                }
 
                 else:
-                    resume_clause = AutomationRun.id > resume_after if resume_after is not None else None
+                    resume_clause = (
+                        AutomationRun.id > resume_after
+                        if resume_after is not None
+                        else None
+                    )
 
                     async def matching_rows():
                         async for automation_run_id, automation_id in stream_rows(
-                            db, AutomationRun.id, AutomationRun.automation_id, filter_clause=resume_clause
+                            db,
+                            AutomationRun.id,
+                            AutomationRun.automation_id,
+                            filter_clause=resume_clause,
                         ):
                             if (
                                 automation_id is None
                                 or automation_id not in all_automation_ids
                                 or automation_id in orphaned_automation_ids
                             ):
-                                yield automation_run_id, {"id": str(automation_run_id), "parent": str(automation_id)}
+                                yield automation_run_id, {
+                                    "id": str(automation_run_id),
+                                    "parent": str(automation_id),
+                                }
 
                 items = await collect(matching_rows())
     elif category in {"orphaned_channels", "orphaned_channel_messages"}:
@@ -5776,19 +5915,26 @@ async def get_preview_detail_page(
                         all_channel_ids.add(channel_id)
                         if str(owner_id) not in active_user_ids:
                             orphaned_channel_ids.add(channel_id)
-                _detail_sets_put(run_id, category, (all_channel_ids, orphaned_channel_ids))
+                _detail_sets_put(
+                    run_id, category, (all_channel_ids, orphaned_channel_ids)
+                )
             else:
                 all_channel_ids, orphaned_channel_ids = channel_sets
             async with get_async_db_context() as db:
                 if category == "orphaned_channels":
-                    resume_clause = Channel.id > resume_after if resume_after is not None else None
+                    resume_clause = (
+                        Channel.id > resume_after if resume_after is not None else None
+                    )
 
                     async def matching_rows():
                         async for channel_id, owner_id in stream_rows(
                             db, Channel.id, Channel.user_id, filter_clause=resume_clause
                         ):
                             if channel_id in orphaned_channel_ids:
-                                yield channel_id, {"id": str(channel_id), "owner": str(owner_id)}
+                                yield channel_id, {
+                                    "id": str(channel_id),
+                                    "owner": str(owner_id),
+                                }
 
                 else:
                     msg_filter = Message.channel_id.isnot(None)
@@ -5832,7 +5978,10 @@ async def get_preview_detail_page(
                                 form_data.delete_orphaned_channels
                                 and channel_id in orphaned_channel_ids
                             ):
-                                yield message_id, {"id": str(message_id), "parent": str(channel_id)}
+                                yield message_id, {
+                                    "id": str(message_id),
+                                    "parent": str(channel_id),
+                                }
 
                 items = await collect(matching_rows())
     elif category == "orphaned_uploads":
@@ -5846,10 +5995,14 @@ async def get_preview_detail_page(
             items = []
             index = 0
             grace_cutoff = time.time() - form_data.orphan_file_grace_hours * 3600
-            for ref, name, size, modified_at in iter_storage_objects(skip_names=active_paths):
+            for ref, name, size, modified_at in iter_storage_objects(
+                skip_names=active_paths
+            ):
                 if ref in active_paths or name in active_paths:
                     continue
-                if _within_grace(modified_at, form_data.orphan_file_grace_hours, grace_cutoff):
+                if _within_grace(
+                    modified_at, form_data.orphan_file_grace_hours, grace_cutoff
+                ):
                     continue
                 if provider in ("gcs", "azure") and "/" in name:
                     continue
@@ -5926,9 +6079,7 @@ async def get_active_file_ids(
 
             all_file_ids = await retry_on_db_lock(_load_file_ids)
         log.debug(f"Preloaded {len(all_file_ids)} file IDs for validation")
-        odd_file_ids = tuple(
-            fid for fid in all_file_ids if not UUID_PATTERN.match(fid)
-        )
+        odd_file_ids = tuple(fid for fid in all_file_ids if not UUID_PATTERN.match(fid))
 
         if preserved_kb_ids is not None:
             # CRITICAL: only preserved/active KBs may keep files alive; a KB
@@ -6123,7 +6274,10 @@ async def get_active_file_ids(
                             if text_val:
                                 chunk.append(text_val)
                                 chunk_bytes += len(text_val)
-                        if chunk_bytes >= max_chunk_bytes or len(chunk) >= batch_size * 4:
+                        if (
+                            chunk_bytes >= max_chunk_bytes
+                            or len(chunk) >= batch_size * 4
+                        ):
                             await _flush()
                     await _flush()
                 return n
@@ -6140,49 +6294,75 @@ async def get_active_file_ids(
         # pre-v0.6.41 databases, some file references may exist only in the
         # JSON column while newer chats use chat_file.
         chat_count = await scan_text_refs(
-            "Scanning chats for file references", Chat, Chat.id, [Chat.chat],
+            "Scanning chats for file references",
+            Chat,
+            Chat.id,
+            [Chat.chat],
             batch_size=200,
         )
         log.debug(f"Scanned {chat_count} chats (legacy JSON) for file references")
 
         # Folders (Folder.items/data)
-        folder_cols = [c for c in (getattr(Folder, "items", None),
-                                   getattr(Folder, "data", None)) if c is not None]
+        folder_cols = [
+            c
+            for c in (getattr(Folder, "items", None), getattr(Folder, "data", None))
+            if c is not None
+        ]
         if folder_cols:
             await scan_text_refs(
-                "Scanning folders", Folder, Folder.id, folder_cols,
+                "Scanning folders",
+                Folder,
+                Folder.id,
+                folder_cols,
             )
 
         # Standalone (channel) messages
         if hasattr(Message, "data"):
             await scan_text_refs(
-                "Scanning channel messages", Message, Message.id, [Message.data],
+                "Scanning channel messages",
+                Message,
+                Message.id,
+                [Message.data],
                 batch_size=500,
             )
 
         # Models (params and meta fields)
-        model_cols = [c for c in (getattr(Model, "params", None),
-                                  getattr(Model, "meta", None)) if c is not None]
+        model_cols = [
+            c
+            for c in (getattr(Model, "params", None), getattr(Model, "meta", None))
+            if c is not None
+        ]
         if model_cols:
             await scan_text_refs(
-                "Scanning models", Model, Model.id, model_cols,
+                "Scanning models",
+                Model,
+                Model.id,
+                model_cols,
             )
 
         # Older model versions can be restored, so their files stay in use
         if ModelHistory is not None:
             await scan_text_refs(
-                "Scanning model history", ModelHistory, ModelHistory.id,
+                "Scanning model history",
+                ModelHistory,
+                ModelHistory.id,
                 [ModelHistory.snapshot],
             )
 
         # Notes store attachments in note.data.files as {"id": ...} entries
         if hasattr(Note, "data"):
             await scan_text_refs(
-                "Scanning notes", Note, Note.id, [Note.data],
+                "Scanning notes",
+                Note,
+                Note.id,
+                [Note.data],
             )
 
         await scan_text_refs(
-            "Scanning profile banners", User, User.id, [User.profile_banner_image_url],
+            "Scanning profile banners",
+            User,
+            User.id,
+            [User.profile_banner_image_url],
             batch_size=1000,
         )
 
@@ -6246,7 +6426,11 @@ def _delete_storage_refs_batch(refs: list[str]) -> int:
         return 0
     provider = (STORAGE_PROVIDER or "local").lower()
 
-    if provider == "s3" and hasattr(Storage, "s3_client") and hasattr(Storage, "_extract_s3_key"):
+    if (
+        provider == "s3"
+        and hasattr(Storage, "s3_client")
+        and hasattr(Storage, "_extract_s3_key")
+    ):
         deleted = 0
         for i in range(0, len(refs), 1000):
             batch = refs[i : i + 1000]
@@ -6260,7 +6444,11 @@ def _delete_storage_refs_batch(refs: list[str]) -> int:
                     },
                 )
                 failed_keys = (
-                    {err.get("Key") for err in (resp.get("Errors") or []) if isinstance(err, dict)}
+                    {
+                        err.get("Key")
+                        for err in (resp.get("Errors") or [])
+                        if isinstance(err, dict)
+                    }
                     if isinstance(resp, dict)
                     else set()
                 )
@@ -6284,12 +6472,18 @@ def _delete_storage_refs_batch(refs: list[str]) -> int:
                         pass
         return deleted
 
-    if provider == "azure" and hasattr(Storage, "container_client") and hasattr(Storage.container_client, "delete_blobs"):
+    if (
+        provider == "azure"
+        and hasattr(Storage, "container_client")
+        and hasattr(Storage.container_client, "delete_blobs")
+    ):
         deleted = 0
         for i in range(0, len(refs), 256):
             batch = refs[i : i + 256]
             try:
-                Storage.container_client.delete_blobs(*[r.rsplit("/", 1)[-1] for r in batch])
+                Storage.container_client.delete_blobs(
+                    *[r.rsplit("/", 1)[-1] for r in batch]
+                )
                 deleted += len(batch)
                 _delete_local_mirrors(batch)
             except Exception as e:
@@ -6302,7 +6496,11 @@ def _delete_storage_refs_batch(refs: list[str]) -> int:
                         pass
         return deleted
 
-    if provider == "gcs" and hasattr(Storage, "bucket") and hasattr(Storage.bucket, "delete_blobs"):
+    if (
+        provider == "gcs"
+        and hasattr(Storage, "bucket")
+        and hasattr(Storage.bucket, "delete_blobs")
+    ):
         deleted = 0
         for i in range(0, len(refs), 100):
             batch = refs[i : i + 100]
@@ -6319,9 +6517,13 @@ def _delete_storage_refs_batch(refs: list[str]) -> int:
                     failed_names: Set[str] = set()
                     Storage.bucket.delete_blobs(
                         [name for _r, name in pairs],
-                        on_error=lambda blob: failed_names.add(getattr(blob, "name", str(blob))),
+                        on_error=lambda blob: failed_names.add(
+                            getattr(blob, "name", str(blob))
+                        ),
                     )
-                    succeeded_refs = [r for r, name in pairs if name not in failed_names]
+                    succeeded_refs = [
+                        r for r, name in pairs if name not in failed_names
+                    ]
                     deleted += len(succeeded_refs)
                     _delete_local_mirrors(succeeded_refs)
                     for ref, name in pairs:
@@ -6330,7 +6532,9 @@ def _delete_storage_refs_batch(refs: list[str]) -> int:
                                 Storage.delete_file(ref)
                                 deleted += 1
                             except Exception as inner_e:
-                                log.warning(f"Failed to delete GCS object {ref}: {inner_e}")
+                                log.warning(
+                                    f"Failed to delete GCS object {ref}: {inner_e}"
+                                )
             except Exception as e:
                 log.debug(f"GCS batch delete failed, falling back per object: {e}")
                 for ref in batch:
@@ -6481,7 +6685,9 @@ async def delete_inactive_users(
                                 source="prune",
                             )
                         except Exception as e:
-                            log.warning(f"Could not announce deleted user {user_id}: {e}")
+                            log.warning(
+                                f"Could not announce deleted user {user_id}: {e}"
+                            )
                     else:
                         log.error(f"Failed to delete user {user_id}")
                 except PruneCancelled:
@@ -6761,7 +6967,9 @@ async def delete_orphaned_memory_rows(active_user_ids) -> int:
                 if await _owner_is_gone(mem_uid, active_user_ids, owner_checks, db=db):
                     batch.append(mem_id)
                 if len(batch) >= 500:
-                    result = await db.execute(delete(Memory).where(Memory.id.in_(batch)))
+                    result = await db.execute(
+                        delete(Memory).where(Memory.id.in_(batch))
+                    )
                     deleted += result.rowcount or 0
                     await db.commit()
                     await _pace(len(batch))
@@ -6830,6 +7038,7 @@ def cleanup_audio_cache(max_age_days: Optional[int] = 30) -> int:
 # ============================================================================
 # Orchestration (from standalone_prune.py run_prune, throttled)
 # ============================================================================
+
 
 async def run_prune(form_data: PruneDataForm) -> dict:
     """Run a prune preview (dry_run) or actual deletion; returns a result dict."""
@@ -6959,9 +7168,7 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                 memory_ids_by_user, orphaned_mem_rows = await get_memory_ids_by_user(
                     active_user_ids, return_orphan_count=True
                 )
-                _prog_stage(
-                    "Reconciling memory embeddings", len(memory_ids_by_user)
-                )
+                _prog_stage("Reconciling memory embeddings", len(memory_ids_by_user))
                 orphaned_memories = (
                     await asyncio.to_thread(
                         vector_cleaner.count_orphaned_memories, memory_ids_by_user
@@ -7166,9 +7373,7 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                 for kb_id in orphan_kb_ids:
                     _raise_if_cancelled()
                     _prog_tick()
-                    if await asyncio.to_thread(
-                        vector_cleaner.delete_collection, kb_id
-                    ):
+                    if await asyncio.to_thread(vector_cleaner.delete_collection, kb_id):
                         await Knowledges.delete_knowledge_by_id(kb_id, db=db)
                         deleted_kb_ids.append(kb_id)
                         deleted_kbs += 1
@@ -7198,7 +7403,9 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                 async for chat_id, chat_uid in _stream_orphan_rows_by_owner(
                     db, Chat, Chat.user_id, active_user_ids
                 ):
-                    if await _owner_is_gone(chat_uid, active_user_ids, owner_checks, db=db):
+                    if await _owner_is_gone(
+                        chat_uid, active_user_ids, owner_checks, db=db
+                    ):
                         chat_batch.append(chat_id)
                         if len(chat_batch) >= 200:
                             n_del = await _delete_chats_batch(db, chat_batch)
@@ -7226,7 +7433,9 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                     db, Tool, Tool.user_id, active_user_ids
                 ):
                     _prog_tick()
-                    if await _owner_is_gone(tool_uid, active_user_ids, owner_checks, db=db):
+                    if await _owner_is_gone(
+                        tool_uid, active_user_ids, owner_checks, db=db
+                    ):
                         if str(tool_id) in shared_tools:
                             continue
                         await Tools.delete_tool_by_id(tool_id, db=db)
@@ -7247,7 +7456,9 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                     db, Function, Function.user_id, active_user_ids
                 ):
                     _prog_tick()
-                    if await _owner_is_gone(fn_uid, active_user_ids, owner_checks, db=db):
+                    if await _owner_is_gone(
+                        fn_uid, active_user_ids, owner_checks, db=db
+                    ):
                         await Functions.delete_function_by_id(fn_id, db=db)
                         functions_deleted += 1
                         deleted_others += 1
@@ -7266,7 +7477,9 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                     db, Note, Note.user_id, active_user_ids
                 ):
                     _prog_tick()
-                    if await _owner_is_gone(note_uid, active_user_ids, owner_checks, db=db):
+                    if await _owner_is_gone(
+                        note_uid, active_user_ids, owner_checks, db=db
+                    ):
                         if str(note_id) in preserved_note_ids:
                             continue
                         await Notes.delete_note_by_id(note_id, db=db)
@@ -7287,7 +7500,9 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                     db, Skill, Skill.user_id, active_user_ids
                 ):
                     _prog_tick()
-                    if await _owner_is_gone(skill_uid, active_user_ids, owner_checks, db=db):
+                    if await _owner_is_gone(
+                        skill_uid, active_user_ids, owner_checks, db=db
+                    ):
                         if str(skill_id) in shared_skills:
                             continue
                         await Skills.delete_skill_by_id(skill_id, db=db)
@@ -7305,10 +7520,16 @@ async def run_prune(form_data: PruneDataForm) -> dict:
             _prog_stage("Deleting orphaned prompts")
             async with get_async_db() as db:
                 async for _pid, prompt_uid, command in _stream_orphan_rows_by_owner(
-                    db, Prompt, Prompt.user_id, active_user_ids, extra_cols=(Prompt.command,)
+                    db,
+                    Prompt,
+                    Prompt.user_id,
+                    active_user_ids,
+                    extra_cols=(Prompt.command,),
                 ):
                     _prog_tick()
-                    if await _owner_is_gone(prompt_uid, active_user_ids, owner_checks, db=db):
+                    if await _owner_is_gone(
+                        prompt_uid, active_user_ids, owner_checks, db=db
+                    ):
                         if str(_pid) in shared_prompts:
                             continue
                         await Prompts.delete_prompt_by_command(command, db=db)
@@ -7329,7 +7550,9 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                     db, Model, Model.user_id, active_user_ids
                 ):
                     _prog_tick()
-                    if await _owner_is_gone(model_uid, active_user_ids, owner_checks, db=db):
+                    if await _owner_is_gone(
+                        model_uid, active_user_ids, owner_checks, db=db
+                    ):
                         if str(model_id) in shared_models:
                             continue
                         await Models.delete_model_by_id(model_id, db=db)
@@ -7353,7 +7576,9 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                     nonlocal folders_deleted, deleted_others
                     if not folder_batch:
                         return
-                    result = await db.execute(delete(Folder).where(Folder.id.in_(folder_batch)))
+                    result = await db.execute(
+                        delete(Folder).where(Folder.id.in_(folder_batch))
+                    )
                     if AccessGrant is not None:
                         await db.execute(
                             delete(AccessGrant).where(
@@ -7381,7 +7606,9 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                 async for folder_id, folder_uid in _stream_orphan_rows_by_owner(
                     db, Folder, Folder.user_id, active_user_ids
                 ):
-                    if await _owner_is_gone(folder_uid, active_user_ids, owner_checks, db=db):
+                    if await _owner_is_gone(
+                        folder_uid, active_user_ids, owner_checks, db=db
+                    ):
                         if str(folder_id) in preserved_folder_ids:
                             continue
                         folder_batch.append(str(folder_id))
@@ -7488,12 +7715,15 @@ async def run_prune(form_data: PruneDataForm) -> dict:
 
         deleted_files = 0
         # A file is orphaned only when unreferenced; batch-check links & delete rows/storage
-        grace_cutoff = int(time.time()) - max(
-            0, int(getattr(form_data, "orphan_file_grace_hours", 0) or 0)
-        ) * 3600
+        grace_cutoff = (
+            int(time.time())
+            - max(0, int(getattr(form_data, "orphan_file_grace_hours", 0) or 0)) * 3600
+        )
         age_filter = or_(File.created_at.is_(None), File.created_at <= grace_cutoff)
         async with get_async_db() as db:
-            _prog_stage("Sweeping orphaned files", await _count_rows(db, File, age_filter))
+            _prog_stage(
+                "Sweeping orphaned files", await _count_rows(db, File, age_filter)
+            )
             candidate_batch: list[tuple[str, Optional[str]]] = []
 
             async def _flush_orphan_files():
@@ -7519,7 +7749,9 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                     succeeded_paths = [path for _fid, path in to_delete if path]
                 except Exception as e:
                     await db.rollback()
-                    log.warning(f"Batch file row delete failed, falling back per file: {e}")
+                    log.warning(
+                        f"Batch file row delete failed, falling back per file: {e}"
+                    )
                     for fid, fpath in to_delete:
                         try:
                             res = await db.execute(delete(File).where(File.id == fid))
@@ -7530,7 +7762,9 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                                     succeeded_paths.append(fpath)
                         except Exception as inner_e:
                             await db.rollback()
-                            log.warning(f"File row {fid} not deleted; keeping its bytes: {inner_e}")
+                            log.warning(
+                                f"File row {fid} not deleted; keeping its bytes: {inner_e}"
+                            )
                 if succeeded_paths:
                     await asyncio.to_thread(_delete_storage_refs_batch, succeeded_paths)
                 # Standalone file-{id} vector collections are swept in bulk by
@@ -7606,9 +7840,13 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                 "Deleting stale knowledge base embeddings",
                 sum(len(file_ids) for file_ids in stale.values()),
             )
-            deleted_stale = await asyncio.to_thread(vector_cleaner.delete_kb_file_chunks, stale)
+            deleted_stale = await asyncio.to_thread(
+                vector_cleaner.delete_kb_file_chunks, stale
+            )
             if deleted_stale > 0:
-                log.info(f"Deleted stale embeddings of {deleted_stale} removed knowledge base files")
+                log.info(
+                    f"Deleted stale embeddings of {deleted_stale} removed knowledge base files"
+                )
         else:
             log.info("Skipping stale KB chunk cleanup (disabled)")
 
@@ -8063,10 +8301,10 @@ MAX_RUNS_KEPT = 20
 
 _STATE = {
     "started": False,
-    "lock": None,          # in-process: never run two passes concurrently
-    "claims": {},          # local claim fallback when Redis is unavailable
-    "tasks": set(),        # keep task refs so passes are not garbage-collected
-    "runs": [],            # manual run history for the UI
+    "lock": None,  # in-process: never run two passes concurrently
+    "claims": {},  # local claim fallback when Redis is unavailable
+    "tasks": set(),  # keep task refs so passes are not garbage-collected
+    "runs": [],  # manual run history for the UI
     "redis": None,
     "redis_prefix": "open-webui",
     "redis_tried": False,
@@ -8097,7 +8335,9 @@ def _redis():
         try:
             from open_webui.utils.redis import get_sentinels_from_env
 
-            sentinels = get_sentinels_from_env(REDIS_SENTINEL_HOSTS, REDIS_SENTINEL_PORT)
+            sentinels = get_sentinels_from_env(
+                REDIS_SENTINEL_HOSTS, REDIS_SENTINEL_PORT
+            )
         except Exception:
             pass
 
@@ -8309,7 +8549,9 @@ def _redis_run_lock_release() -> None:
     try:
         r.eval(_REDIS_UNLOCK_LUA, 1, key, token)
     except Exception as e:
-        log.warning(f"prune: Redis run lock release failed (expires in {RUN_LOCK_TTL}s): {e}")
+        log.warning(
+            f"prune: Redis run lock release failed (expires in {RUN_LOCK_TTL}s): {e}"
+        )
 
 
 async def _lock_heartbeat():
@@ -8336,7 +8578,10 @@ async def _lock_heartbeat():
                     data = json.loads(PruneLock.LOCK_FILE.read_text())
                     if data.get("operation_id") == owned_id:
                         data["timestamp"] = datetime.utcnow().isoformat()
-                        tmp_path = PruneLock.LOCK_FILE.parent / f".prune.lock.{os.getpid()}.hb.tmp"
+                        tmp_path = (
+                            PruneLock.LOCK_FILE.parent
+                            / f".prune.lock.{os.getpid()}.hb.tmp"
+                        )
                         tmp_path.write_text(json.dumps(data))
                         os.replace(str(tmp_path), str(PruneLock.LOCK_FILE))
                         tmp_path = None
@@ -8367,7 +8612,9 @@ def _combined_lock_acquire() -> bool:
             _redis_run_lock_release()
         return False
     try:
-        _RUN_LOCK_TOKEN["hb"] = asyncio.get_running_loop().create_task(_lock_heartbeat())
+        _RUN_LOCK_TOKEN["hb"] = asyncio.get_running_loop().create_task(
+            _lock_heartbeat()
+        )
     except RuntimeError:
         _RUN_LOCK_TOKEN["hb"] = None
     return True
@@ -8482,7 +8729,9 @@ def _form_from_valves(v: dict) -> PruneDataForm:
         delete_orphaned_functions=v.get("delete_orphaned_functions", False),
         delete_orphaned_prompts=v["delete_orphaned_prompts"],
         delete_orphaned_knowledge_bases=v["delete_orphaned_knowledge_bases"],
-        exempt_shared_orphaned_knowledge_bases=v.get("exempt_shared_orphaned_knowledge_bases", True),
+        exempt_shared_orphaned_knowledge_bases=v.get(
+            "exempt_shared_orphaned_knowledge_bases", True
+        ),
         exempt_shared_orphaned_models=v.get("exempt_shared_orphaned_models", True),
         exempt_shared_orphaned_prompts=v.get("exempt_shared_orphaned_prompts", True),
         exempt_shared_orphaned_tools=v.get("exempt_shared_orphaned_tools", True),
@@ -8716,9 +8965,7 @@ class _RunLogHandler(logging.Handler):
             pass
 
 
-def _run_summary(
-    run: dict, log_tail: int = 0, progress: Optional[dict] = None
-) -> dict:
+def _run_summary(run: dict, log_tail: int = 0, progress: Optional[dict] = None) -> dict:
     out = {k: v for k, v in run.items() if k != "log"}
     out["log_lines"] = len(run["log"])
     out["log"] = run["log"][-log_tail:] if log_tail else run["log"]
@@ -8847,9 +9094,7 @@ def mount_routes(app, settings: dict):
         # Drop our stale routes here so the fresh handlers mounted below take
         # effect on update, no restart required.
         stale_ids = {id(r) for r in stale}
-        app.router.routes[:] = [
-            r for r in app.router.routes if id(r) not in stale_ids
-        ]
+        app.router.routes[:] = [r for r in app.router.routes if id(r) not in stale_ids]
         log.info("prune: refreshed %d route(s) after code update", len(stale))
 
     async def get_active_admin(user=Depends(get_admin_user)):
@@ -8893,9 +9138,8 @@ def mount_routes(app, settings: dict):
         prog = await asyncio.to_thread(_redis_get_progress)
         redis_locked = await asyncio.to_thread(_redis_is_locked)
         running = (
-            (_STATE["lock"] is not None and _STATE["lock"].locked())
-            or redis_locked
-        )
+            _STATE["lock"] is not None and _STATE["lock"].locked()
+        ) or redis_locked
         current = (
             next((r for r in all_runs if r["status"] == "running"), None)
             if running
@@ -8906,13 +9150,17 @@ def mount_routes(app, settings: dict):
             "vector_db": str(VECTOR_DB) if VECTOR_DB else None,
             "storage_provider": str(STORAGE_PROVIDER or "local"),
             "running": running,
-            "current": _run_summary(current, log_tail=20, progress=prog) if current else None,
+            "current": (
+                _run_summary(current, log_tail=20, progress=prog) if current else None
+            ),
             "progress": prog if running else None,
         }
 
     async def _start_manual_run(body: dict, user, dry_run: bool):
         """Create a run record and launch preview/execute in the background."""
-        if (_STATE["lock"] is not None and _STATE["lock"].locked()) or await asyncio.to_thread(_redis_is_locked):
+        if (
+            _STATE["lock"] is not None and _STATE["lock"].locked()
+        ) or await asyncio.to_thread(_redis_is_locked):
             return JSONResponse(
                 status_code=409,
                 content={"ok": False, "error": "A prune pass is already in progress"},
@@ -8929,7 +9177,10 @@ def mount_routes(app, settings: dict):
         except ValidationError as e:
             return JSONResponse(
                 status_code=422,
-                content={"ok": False, "error": f"Invalid prune options: {e.errors()[0].get('msg', str(e))}"},
+                content={
+                    "ok": False,
+                    "error": f"Invalid prune options: {e.errors()[0].get('msg', str(e))}",
+                },
             )
         run = {
             "id": str(uuid.uuid4())[:8],
@@ -9035,7 +9286,9 @@ def mount_routes(app, settings: dict):
             run["cancel_requested"] = True
             _CANCEL["active"] = True
         await asyncio.to_thread(_redis_set_cancel, True)
-        log.info(f"prune: cancel requested for {run['mode']} run {run_id} by {user.email}")
+        log.info(
+            f"prune: cancel requested for {run['mode']} run {run_id} by {user.email}"
+        )
         return {"ok": True, "run_id": run_id, "status": "cancelling"}
 
     @router.get(f"{prefix}/api/runs", include_in_schema=False)
@@ -9048,9 +9301,15 @@ def mount_routes(app, settings: dict):
     async def run_detail(run_id: str, user=Depends(get_active_admin)):
         r = await asyncio.to_thread(_redis_load_run, run_id)
         if r is not None:
-            prog = await asyncio.to_thread(_redis_get_progress) if r["status"] == "running" else None
+            prog = (
+                await asyncio.to_thread(_redis_get_progress)
+                if r["status"] == "running"
+                else None
+            )
             return _run_summary(r, log_tail=1000, progress=prog)
-        return JSONResponse(status_code=404, content={"ok": False, "error": "not found"})
+        return JSONResponse(
+            status_code=404, content={"ok": False, "error": "not found"}
+        )
 
     before = len(app.router.routes)
     app.include_router(router)
@@ -9059,7 +9318,11 @@ def mount_routes(app, settings: dict):
     routes = app.router.routes
     added = routes[before:]
     spa_i = next(
-        (i for i, r in enumerate(routes) if getattr(r, "name", None) == "spa-static-files"),
+        (
+            i
+            for i, r in enumerate(routes)
+            if getattr(r, "name", None) == "spa-static-files"
+        ),
         None,
     )
     if spa_i is not None and added:
@@ -9293,9 +9556,13 @@ class Event:
 
         if name == "system.startup.completed":
             self._init(__app__, v)
-            if v["enable_automatic_deletion"] and await asyncio.to_thread(_claim, "full-sweep-boot", 600):
+            if v["enable_automatic_deletion"] and await asyncio.to_thread(
+                _claim, "full-sweep-boot", 600
+            ):
                 interval_hours = int(v["full_sweep_interval_hours"] or 0)
-                if interval_hours == 0 or await asyncio.to_thread(_claim, "full-sweep", _full_sweep_ttl(v)):
+                if interval_hours == 0 or await asyncio.to_thread(
+                    _claim, "full-sweep", _full_sweep_ttl(v)
+                ):
                     _spawn(
                         "startup-full",
                         lambda: _pass_full(v),
@@ -9311,7 +9578,6 @@ class Event:
                 return
             log.info("prune: late init after code update (no restart seen)")
             self._init(__app__, v)
-
 
         if not v["enable_automatic_deletion"]:
             return
@@ -9354,7 +9620,9 @@ class Event:
             "file.all_deleted",
             "file.deleted_all",
         ):
-            if event.get("source") != "prune" and await asyncio.to_thread(_claim_full_sweep, v):
+            if event.get("source") != "prune" and await asyncio.to_thread(
+                _claim_full_sweep, v
+            ):
                 _spawn(
                     "full",
                     lambda: _pass_full(v),
