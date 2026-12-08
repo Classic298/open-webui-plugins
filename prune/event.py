@@ -3,7 +3,7 @@ title: Prune
 author: classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298/prune-open-webui
-version: 0.12.3
+version: 0.12.4
 required_open_webui_version: 0.14.0
 description: Automatic, throttled database and storage cleanup. Configure retention via Valves (0 = disabled); pruning runs event-driven on one worker only, slowly, so a live instance stays responsive.
 """
@@ -3615,26 +3615,51 @@ def get_sync_engine():
 
 
 async def get_all_user_ids() -> Set[str]:
-    """Return all user ids via PK-only scan (avoids full User ORM + avatar/JSON deserialization)."""
+    """Return all user ids via unordered sequential scan (avoids random UUID heap seeks)."""
 
     async def _scan():
+        ids: Set[str] = set()
         async with get_async_db_context() as db:
-            return {str(uid) async for (uid,) in stream_rows(db, User.id)}
+            result = await db.execute(select(User.id))
+            while True:
+                rows = result.fetchmany(5000)
+                if not rows:
+                    break
+                await _scan_pace(len(rows))
+                for (uid,) in rows:
+                    ids.add(str(uid))
+        return ids
 
     return await retry_on_db_lock(_scan)
 
 
-async def get_user_activity_rows() -> list[tuple[str, Optional[str], Optional[int]]]:
-    """Return [(id, role, last_active_at)] without loading avatars or JSON columns."""
+async def get_user_activity_rows() -> Tuple[
+    list[tuple[str, Optional[str], Optional[int]]], Optional[str]
+]:
+    """Return ([(id, role, last_active_at)], primary_admin_id) in one unordered sequential scan."""
 
     async def _scan():
+        users = []
+        primary_admin_id: Optional[str] = None
+        earliest_created: Optional[int] = None
         async with get_async_db_context() as db:
-            return [
-                (str(uid), role, last_active_at)
-                async for uid, role, last_active_at in stream_rows(
-                    db, User.id, User.role, User.last_active_at
-                )
-            ]
+            result = await db.execute(
+                select(User.id, User.role, User.last_active_at, User.created_at)
+            )
+            while True:
+                rows = result.fetchmany(5000)
+                if not rows:
+                    break
+                await _scan_pace(len(rows))
+                for uid, role, last_active_at, created_at in rows:
+                    uid_str = str(uid)
+                    users.append((uid_str, role, last_active_at))
+                    if created_at is not None and (
+                        earliest_created is None or created_at < earliest_created
+                    ):
+                        earliest_created = created_at
+                        primary_admin_id = uid_str
+        return users, primary_admin_id
 
     return await retry_on_db_lock(_scan)
 
@@ -3884,26 +3909,32 @@ async def get_preserved_note_ids(
 
 
 async def _scan_file_metadata(grace_hours: int) -> dict:
-    """Single scan of the file table returning all_ids, active_paths, recent_ids and grace_protected_ids."""
+    """Single unordered sequential scan of the file table (avoids random UUID heap seeks)."""
     grace_cutoff = int(time.time()) - max(0, int(grace_hours or 0)) * 3600
     all_ids: Set[str] = set()
     active_paths: Set[str] = set()
     recent_ids: Set[str] = set()
     grace_protected_ids: Set[str] = set()
     async with get_async_db_context() as db:
-        async for fid, path, created_at, updated_at in stream_rows(
-            db, File.id, File.path, File.created_at, File.updated_at
-        ):
-            fid_str = str(fid)
-            all_ids.add(fid_str)
-            if path:
-                active_paths.add(path)
-                active_paths.add(os.path.normpath(path))
-                active_paths.add(os.path.basename(path))
-            if created_at is not None and created_at > grace_cutoff:
-                grace_protected_ids.add(fid_str)
-            if updated_at is not None and updated_at > grace_cutoff:
-                recent_ids.add(fid_str)
+        result = await db.execute(
+            select(File.id, File.path, File.created_at, File.updated_at)
+        )
+        while True:
+            rows = result.fetchmany(5000)
+            if not rows:
+                break
+            await _scan_pace(len(rows))
+            for fid, path, created_at, updated_at in rows:
+                fid_str = str(fid)
+                all_ids.add(fid_str)
+                if path:
+                    active_paths.add(path)
+                    active_paths.add(os.path.normpath(path))
+                    active_paths.add(os.path.basename(path))
+                if created_at is not None and created_at > grace_cutoff:
+                    grace_protected_ids.add(fid_str)
+                if updated_at is not None and updated_at > grace_cutoff:
+                    recent_ids.add(fid_str)
     return {
         "all_ids": all_ids,
         "active_paths": active_paths,
@@ -5586,8 +5617,7 @@ async def get_preview_detail_page(
         cached = _detail_sets_get(run_id, category)
         if cached is not None:
             return cached
-        all_users = await get_user_activity_rows()
-        primary_admin_id = await get_first_user_id()
+        all_users, primary_admin_id = await get_user_activity_rows()
         active_user_ids = _active_user_ids_excluding_inactive(
             all_users, form_data, primary_admin_id=primary_admin_id
         )
@@ -5830,8 +5860,7 @@ async def get_preview_detail_page(
         else:
             automation_sets = _detail_sets_get(run_id, category)
             if automation_sets is None:
-                all_users = await get_user_activity_rows()
-                primary_admin_id = await get_first_user_id()
+                all_users, primary_admin_id = await get_user_activity_rows()
                 active_user_ids = _active_user_ids_excluding_inactive(
                     all_users, form_data, primary_admin_id=primary_admin_id
                 )
@@ -5901,8 +5930,7 @@ async def get_preview_detail_page(
         else:
             channel_sets = _detail_sets_get(run_id, category)
             if channel_sets is None:
-                all_users = await get_user_activity_rows()
-                primary_admin_id = await get_first_user_id()
+                all_users, primary_admin_id = await get_user_activity_rows()
                 active_user_ids = _active_user_ids_excluding_inactive(
                     all_users, form_data, primary_admin_id=primary_admin_id
                 )
@@ -7068,8 +7096,7 @@ async def run_prune(form_data: PruneDataForm) -> dict:
 
             # Single lightweight scan of users, files, KBs, shared grants and timer parents
             _prog_stage("Loading users")
-            all_users = await get_user_activity_rows()
-            primary_admin_id = await get_first_user_id()
+            all_users, primary_admin_id = await get_user_activity_rows()
             all_user_ids = {uid for uid, _role, _la in all_users}
             active_user_ids = _active_user_ids_excluding_inactive(
                 all_users, form_data, primary_admin_id=primary_admin_id
@@ -8295,7 +8322,7 @@ def asset_register(
 # manual admin UI + API (same deletion engine as the automatic passes)
 # ============================================================================
 
-PLUGIN_VERSION = "0.12.3"
+PLUGIN_VERSION = "0.12.4"
 MAX_RUN_LOG_LINES = 4000
 MAX_RUNS_KEPT = 20
 
