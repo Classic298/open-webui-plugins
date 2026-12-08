@@ -3,9 +3,9 @@ title: Prune
 author: classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298/prune-open-webui
-version: 0.12.6
+version: 0.12.7
 required_open_webui_version: 0.14.0
-description: Automatic, throttled database and storage cleanup. Configure retention via Valves (0 = disabled); pruning runs event-driven on one worker only, slowly, so a live instance stays responsive.
+description: Automatic, throttled database and storage cleanup. Configure retention via Valves (0 = disabled); pruning runs event-driven on one worker only, throttled so a live instance stays responsive.
 """
 
 # Single-file Event function port of https://github.com/Classic298/prune-open-webui.
@@ -27,7 +27,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 # saturating the database or the event loop on a live instance. Manual runs may
 # set the run_* overrides for their duration.
 _PACE = {
-    "rows_per_second": 50,
+    "rows_per_second": 5000,
     "scan_rows_per_second": 0,
     "run_rows_per_second": None,
     "run_scan_rows_per_second": None,
@@ -179,7 +179,7 @@ class PruneDataForm(BaseModel):
     days: Optional[int] = None
     exempt_archived_chats: bool = True
     exempt_pinned_chats: bool = True
-    exempt_chats_in_folders: bool = False
+    exempt_chats_in_folders: bool = True
     # Retention policy: delete live, owned, in-use KBs by age (DANGEROUS, opt-in)
     delete_knowledge_bases_older_than_days: Optional[int] = None
     knowledge_bases_age_field: str = "created_at"  # 'created_at' or 'updated_at'
@@ -3347,6 +3347,7 @@ from sqlalchemy import (
     Text,
     true,
 )
+from sqlalchemy.dialects.postgresql import ARRAY as PG_ARRAY
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -3468,11 +3469,7 @@ async def _count_rows(db, table, filter_clause=None) -> Optional[int]:
     if not _PROGRESS.get("active"):
         return None
     try:
-        if (
-            filter_clause is None
-            and db.bind is not None
-            and "postgresql" in str(db.bind.url)
-        ):
+        if filter_clause is None and db.get_bind().dialect.name == "postgresql":
             table_name = getattr(table, "__tablename__", None)
             if table_name:
                 est = (
@@ -3618,6 +3615,7 @@ async def get_all_user_ids() -> Set[str]:
     """Return all user ids via unordered sequential scan (avoids random UUID heap seeks)."""
 
     async def _scan():
+        t0 = time.perf_counter()
         ids: Set[str] = set()
         async with get_async_db_context() as db:
             result = await db.execute(select(User.id))
@@ -3629,9 +3627,19 @@ async def get_all_user_ids() -> Set[str]:
                 await asyncio.sleep(0)
                 for (uid,) in rows:
                     ids.add(str(uid))
+        log.info("Loaded %d user ids in %.2fs", len(ids), time.perf_counter() - t0)
         return ids
 
     return await retry_on_db_lock(_scan)
+
+
+async def _load_active_user_ids(form_data: PruneDataForm) -> Set[str]:
+    if form_data.delete_inactive_users_days is None:
+        return await get_all_user_ids()
+    all_users, primary_admin_id = await get_user_activity_rows()
+    return _active_user_ids_excluding_inactive(
+        all_users, form_data, primary_admin_id=primary_admin_id
+    )
 
 
 async def get_user_activity_rows() -> Tuple[
@@ -5622,10 +5630,7 @@ async def get_preview_detail_page(
         cached = _detail_sets_get(run_id, category)
         if cached is not None:
             return cached
-        all_users, primary_admin_id = await get_user_activity_rows()
-        active_user_ids = _active_user_ids_excluding_inactive(
-            all_users, form_data, primary_admin_id=primary_admin_id
-        )
+        active_user_ids = await _load_active_user_ids(form_data)
         exempt_ids = set()
         if shared_resource_type == "note":
             exempt_ids = await get_preserved_note_ids(
@@ -5865,10 +5870,7 @@ async def get_preview_detail_page(
         else:
             automation_sets = _detail_sets_get(run_id, category)
             if automation_sets is None:
-                all_users, primary_admin_id = await get_user_activity_rows()
-                active_user_ids = _active_user_ids_excluding_inactive(
-                    all_users, form_data, primary_admin_id=primary_admin_id
-                )
+                active_user_ids = await _load_active_user_ids(form_data)
                 all_automation_ids = set()
                 orphaned_automation_ids = set()
                 async with get_async_db_context() as db:
@@ -5935,10 +5937,7 @@ async def get_preview_detail_page(
         else:
             channel_sets = _detail_sets_get(run_id, category)
             if channel_sets is None:
-                all_users, primary_admin_id = await get_user_activity_rows()
-                active_user_ids = _active_user_ids_excluding_inactive(
-                    all_users, form_data, primary_admin_id=primary_admin_id
-                )
+                active_user_ids = await _load_active_user_ids(form_data)
                 all_channel_ids = set()
                 orphaned_channel_ids = set()
                 async with get_async_db_context() as db:
@@ -6419,11 +6418,13 @@ async def get_active_file_ids(
         ]
         if chat_message_cols:
             pg_scanned = False
-            if not odd_file_ids:
+            remaining_ids.difference_update(active_file_ids)
+            remaining_odd.difference_update(active_file_ids)
+            # Cap SQL unnest fan-out when many non-UUID ids remain
+            if len(remaining_odd) <= 500:
                 try:
                     async with get_async_db() as db:
-                        is_pg = db.bind is not None and "postgresql" in str(db.bind.url)
-                        if is_pg:
+                        if db.get_bind().dialect.name == "postgresql":
                             total = await _count_rows(db, ChatMessage)
                             _prog_stage("Scanning chat messages", total)
                             col_casts = ", ".join(
@@ -6434,51 +6435,65 @@ async def get_active_file_ids(
                             )
                             window_size = 10000
 
-                            async def _run_pg_window(where_sql: str, params: dict) -> None:
-                                params = {
+                            async def _run_pg_window(
+                                where_sql: str, params: dict
+                            ) -> None:
+                                query_params = {
                                     **params,
-                                    "uuid_re": UUID_ANYWHERE_PATTERN.pattern,
                                     "hash_re": HASH_BASED_COLLECTION_REF_PATTERN.pattern,
                                 }
-                                if remaining_ids:
-                                    sql = (
-                                        f"WITH combined AS MATERIALIZED ("
-                                        f"  SELECT concat_ws(' ', {col_casts}) AS blob "
-                                        f"  FROM chat_message "
-                                        f"  WHERE {where_sql} AND ({non_null_sql})"
-                                        f"), "
-                                        f"uuids AS ("
-                                        f"  SELECT DISTINCT (regexp_matches(blob, :uuid_re, 'g'))[1] AS val "
-                                        f"  FROM combined WHERE blob LIKE '%-%-%-%-%'"
-                                        f"), "
-                                        f"hashes AS ("
-                                        f"  SELECT DISTINCT (regexp_matches(blob, :hash_re, 'g'))[1] AS val "
-                                        f"  FROM combined WHERE blob LIKE '%\"collection_name\"%'"
-                                        f") "
-                                        f"SELECT 'file' AS kind, val FROM uuids "
-                                        f"UNION ALL "
-                                        f"SELECT 'hash' AS kind, val FROM hashes"
+                                selects = [
+                                    "SELECT DISTINCT 'hash' AS kind, "
+                                    "(regexp_matches(blob, :hash_re, 'g'))[1] AS val "
+                                    "FROM combined WHERE blob LIKE '%\"collection_name\"%'"
+                                ]
+                                if len(remaining_ids) > len(remaining_odd):
+                                    query_params["uuid_re"] = (
+                                        UUID_ANYWHERE_PATTERN.pattern
                                     )
-                                else:
-                                    sql = (
-                                        f"WITH combined AS MATERIALIZED ("
-                                        f"  SELECT concat_ws(' ', {col_casts}) AS blob "
-                                        f"  FROM chat_message "
-                                        f"  WHERE {where_sql} AND ({non_null_sql})"
-                                        f") "
-                                        f"SELECT DISTINCT 'hash' AS kind, "
-                                        f"  (regexp_matches(blob, :hash_re, 'g'))[1] AS val "
-                                        f"FROM combined WHERE blob LIKE '%\"collection_name\"%'"
+                                    selects.append(
+                                        "SELECT DISTINCT 'file' AS kind, "
+                                        "(regexp_matches(blob, :uuid_re, 'g'))[1] AS val "
+                                        "FROM combined WHERE blob LIKE '%-%-%-%-%'"
                                     )
-                                rows = (await db.execute(text(sql), params)).fetchall()
+                                odd_map: dict[str, list[str]] = {}
+                                for odd_id in remaining_odd:
+                                    odd_map.setdefault(odd_id, []).append(odd_id)
+                                    escaped = json.dumps(odd_id)[1:-1]
+                                    if escaped != odd_id:
+                                        odd_map.setdefault(escaped, []).append(odd_id)
+                                if odd_map:
+                                    query_params["odd_ids"] = list(odd_map)
+                                    selects.append(
+                                        "SELECT DISTINCT 'file' AS kind, o AS val "
+                                        "FROM combined, unnest(:odd_ids) AS o "
+                                        "WHERE strpos(blob, o) > 0"
+                                    )
+                                sql = (
+                                    f"WITH combined AS MATERIALIZED ("
+                                    f"  SELECT concat_ws(' ', {col_casts}) AS blob "
+                                    f"  FROM chat_message "
+                                    f"  WHERE {where_sql} AND ({non_null_sql})"
+                                    f") {' UNION ALL '.join(selects)}"
+                                )
+                                stmt = text(sql)
+                                if odd_map:
+                                    stmt = stmt.bindparams(
+                                        bindparam("odd_ids", type_=PG_ARRAY(Text))
+                                    )
+                                rows = (await db.execute(stmt, query_params)).fetchall()
                                 for kind, val in rows:
                                     if not val:
                                         continue
                                     val_str = str(val)
                                     if kind == "file":
-                                        if val_str in remaining_ids:
-                                            active_file_ids.add(val_str)
-                                            remaining_ids.discard(val_str)
+                                        for matched_id in odd_map.get(
+                                            val_str, (val_str,)
+                                        ):
+                                            if matched_id in remaining_ids:
+                                                active_file_ids.add(matched_id)
+                                                remaining_ids.discard(matched_id)
+                                                remaining_odd.discard(matched_id)
                                     else:
                                         hash_based_collections.add(val_str)
 
@@ -6543,7 +6558,7 @@ async def get_active_file_ids(
 
             if not pg_scanned:
                 cm_filter = None
-                if not odd_file_ids:
+                if not remaining_odd:
                     like_clauses = []
                     for col in chat_message_cols:
                         text_col = cast(col, Text)
@@ -7228,11 +7243,17 @@ async def run_prune(form_data: PruneDataForm) -> dict:
 
             # Single lightweight scan of users, files, KBs, shared grants and timer parents
             _prog_stage("Loading users")
-            all_users, primary_admin_id = await get_user_activity_rows()
-            all_user_ids = {uid for uid, _role, _la in all_users}
-            active_user_ids = _active_user_ids_excluding_inactive(
-                all_users, form_data, primary_admin_id=primary_admin_id
-            )
+            if form_data.delete_inactive_users_days is not None:
+                all_users, primary_admin_id = await get_user_activity_rows()
+                all_user_ids = {uid for uid, _role, _la in all_users}
+                active_user_ids = _active_user_ids_excluding_inactive(
+                    all_users, form_data, primary_admin_id=primary_admin_id
+                )
+            else:
+                all_users = None
+                primary_admin_id = None
+                all_user_ids = await get_all_user_ids()
+                active_user_ids = all_user_ids
 
             _prog_stage("Indexing file rows")
             file_meta = await _scan_file_metadata(form_data.orphan_file_grace_hours)
@@ -8454,7 +8475,7 @@ def asset_register(
 # manual admin UI + API (same deletion engine as the automatic passes)
 # ============================================================================
 
-PLUGIN_VERSION = "0.12.6"
+PLUGIN_VERSION = "0.12.7"
 MAX_RUN_LOG_LINES = 4000
 MAX_RUNS_KEPT = 20
 
@@ -9514,7 +9535,7 @@ class Event:
             description="URL path of the manual Prune page. Changing it requires a server restart.",
         )
         deletion_rows_per_second: int = Field(
-            default=50,
+            default=5000,
             description="Speed limit for all pruning, in database rows per second, so large cleanups never slow down a live instance. Applies immediately, even to a pass that is already running. 0 = no limit.",
         )
         scan_rows_per_second: int = Field(
@@ -9546,7 +9567,7 @@ class Event:
             description="\u21b3 Never auto-delete pinned chats, even past the age limit.",
         )
         exempt_chats_in_folders: bool = Field(
-            default=False,
+            default=True,
             description="\u21b3 Never auto-delete chats that are organized into folders.",
         )
         audio_cache_max_age_days: int = Field(
@@ -10011,6 +10032,8 @@ border:1px solid var(--border-strong);background:var(--surface-2);color:var(--te
     <button type="button" class="danger-summary" id="dangerSummary"><span class="dot"></span><span id="dangerCount"></span><span class="names" id="dangerNames"></span></button>
     <span id="status"></span>
     <span class="spacer"></span>
+    <button type="button" id="btnReset">Reset defaults</button>
+    <button type="button" id="btnSave">Save config</button>
     <button type="button" class="ghost" id="btnCancel" style="display:none">Cancel</button>
     <button type="button" id="btnPreview">Preview</button>
     <button type="button" class="danger" id="btnExecute">Execute…</button>
@@ -10068,9 +10091,9 @@ const SECTIONS = [
    desc:'Read speed for this run’s database scans.',
    tip:{note:'Caps every database scan of THIS run (preview counts, orphan detection and the scans Execute does while deleting), overriding the valve. Higher = faster, lower = gentler on a live database. Seeded at 50000/s for snappy on-demand runs. Clear the field to use the valve (default 10000/s). 0 = no limit.',
     example:'5000 makes a preview on a busy server slower but lighter.'}},
-  {k:'deletion_rows_per_second',t:'num',label:'Deletion speed',unit:'rows/s',val:500,ph:'valve',
+  {k:'deletion_rows_per_second',t:'num',label:'Deletion speed',unit:'rows/s',val:5000,ph:'valve',
    desc:'Delete speed, Execute only.',
-   tip:{note:'Overrides the valve for THIS run only (Execute only). Higher = faster cleanup, lower = gentler on a live instance. Seeded at 500/s for hand-run cleanups. Clear the field to use the valve (default 50/s). 0 = no limit.',
+   tip:{note:'Overrides the valve for THIS run only (Execute only). Higher = faster cleanup, lower = gentler on a live instance. Seeded at 5000/s for hand-run cleanups. Clear the field to use the valve (default 5000/s). 0 = no limit.',
     example:'50 deletes about 50 rows a second, so 30,000 rows take about 10 minutes.'}},
  ]},
  {title:'🕒 Age Rules', fields:[
@@ -10085,9 +10108,9 @@ const SECTIONS = [
   {k:'exempt_pinned_chats',t:'chk',def:true,label:'Keep pinned chats',
    desc:'Pinned chats survive the age rule above.',
    tip:{keeps:'Every pinned chat, however old.',deletes:'With this off, old pinned chats are deleted like any other chat.'}},
-  {k:'exempt_chats_in_folders',t:'chk',def:false,label:'Keep chats in folders',
+  {k:'exempt_chats_in_folders',t:'chk',def:true,label:'Keep chats in folders',
    desc:'Chats organized into folders survive the age rule above.',
-   tip:{keeps:'Every chat inside a folder, however old.',deletes:'With this off (the default), chats in folders age like any other chat.'}},
+   tip:{keeps:'Every chat inside a folder, however old.',deletes:'With this off, chats in folders age like any other chat.'}},
   {k:'audio_cache_max_age_days',t:'num',label:'Delete audio cache older than',unit:'days',
    desc:'Cached text-to-speech and transcription audio. Empty = keep forever.',
    tip:{deletes:'Text-to-speech and transcription audio files in the cache whose file date is older than this many days.',
@@ -10219,6 +10242,7 @@ const DANGER={
  exempt_pending_users:{when:offWhileSet('delete_inactive_users_days'),reason:'Accounts awaiting approval can be deleted'},
  exempt_archived_chats:{when:offWhileSet('days'),reason:'Old archived chats get deleted too'},
  exempt_pinned_chats:{when:offWhileSet('days'),reason:'Old pinned chats get deleted too'},
+ exempt_chats_in_folders:{when:offWhileSet('days'),reason:'Old chats in folders get deleted too'},
  exempt_shared_orphaned_knowledge_bases:{when:isOff,reason:'Deletes knowledge bases others still use'},
  exempt_shared_orphaned_prompts:{when:isOff,reason:'Deletes prompts others still use'},
  exempt_shared_orphaned_models:{when:isOff,reason:'Deletes models others still use'},
@@ -10243,6 +10267,7 @@ function tipIcon(field){
 }
 const plainLabel=field=>field.label.startsWith('↳ ')?field.label.slice(2):field.label;
 const FIELDS={};
+const CONFIG_KEY='owui_prune_config:'+PREFIX;
 
 function controlHtml(field){
   if(field.t==='num'){
@@ -10386,6 +10411,75 @@ function form(){
   }
   if(f.orphan_file_grace_hours===null)f.orphan_file_grace_hours=0;
   return f;
+}
+
+function parseNumValue(key,raw){
+  if(raw==='')return '';
+  if(!/^[0-9]+$/.test(raw))return null;
+  const n=parseInt(raw,10);
+  if(!Number.isSafeInteger(n)||(n===0&&!ZERO_OK.has(key)))return null;
+  return String(n);
+}
+function loadConfig(){
+  let saved;
+  try{
+    const raw=localStorage.getItem(CONFIG_KEY);
+    if(!raw)return;
+    saved=JSON.parse(raw);
+  }catch(e){return;}
+  if(!saved||typeof saved!=='object')return;
+  for(const section of SECTIONS)for(const field of section.fields){
+    const value=saved[field.k];
+    if(value===undefined)continue;
+    const input=document.getElementById('f_'+field.k);
+    if(field.t==='chk'){
+      if(typeof value==='boolean'){input.checked=value;input.dispatchEvent(new Event('change'));}
+    }else if(field.t==='sel'){
+      if(typeof value==='string'&&field.options.includes(value))input.value=value;
+    }else if(typeof value==='string'){
+      const normalized=parseNumValue(field.k,value.trim());
+      if(normalized!==null)input.value=normalized;
+    }
+  }
+  refreshDanger();
+}
+function saveConfig(){
+  const saved={};
+  for(const section of SECTIONS)for(const field of section.fields){
+    const input=document.getElementById('f_'+field.k);
+    if(field.t==='chk'){saved[field.k]=input.checked;}
+    else if(field.t==='sel'){saved[field.k]=input.value;}
+    else{
+      const bad=input.validity&&input.validity.badInput;
+      const normalized=bad?null:parseNumValue(field.k,input.value.trim());
+      if(normalized===null){
+        msg('Enter a whole number >= '+(ZERO_OK.has(field.k)?'0':'1')+' for '+plainLabel(field)+'.');
+        return;
+      }
+      saved[field.k]=normalized;
+    }
+  }
+  try{
+    localStorage.setItem(CONFIG_KEY,JSON.stringify(saved));
+    for(const section of SECTIONS)for(const field of section.fields){
+      if(field.t==='num')document.getElementById('f_'+field.k).value=saved[field.k];
+    }
+    refreshDanger();
+    msg('Configuration saved.');
+  }catch(e){
+    msg('Could not save configuration: '+e.message);
+  }
+}
+function resetConfig(){
+  try{localStorage.removeItem(CONFIG_KEY);}catch(e){}
+  for(const section of SECTIONS)for(const field of section.fields){
+    const input=document.getElementById('f_'+field.k);
+    if(field.t==='chk'){input.checked=Boolean(field.def);input.dispatchEvent(new Event('change'));}
+    else if(field.t==='sel'){input.value=field.options[0];}
+    else{input.value=field.val!==undefined?String(field.val):'';}
+  }
+  refreshDanger();
+  msg('Reset to defaults.');
 }
 
 async function api(path,opts={}){
@@ -10643,8 +10737,11 @@ async function initStatus(){
 }
 
 build();
+loadConfig();
 bindTips();
 bindConfirm();
+document.getElementById('btnReset').onclick=resetConfig;
+document.getElementById('btnSave').onclick=saveConfig;
 document.getElementById('btnPreview').onclick=doPreview;
 document.getElementById('btnExecute').onclick=doExecute;
 document.getElementById('btnCancel').onclick=doCancel;
