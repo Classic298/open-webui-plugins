@@ -3,7 +3,7 @@ title: Better Banners
 author: Classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
-version: 1.0.7
+version: 1.0.8
 required_open_webui_version: 0.11.3
 description: Shows the banners from Open WebUI's admin Banners settings in every chat, at the top of the page or right above the message input. Users can collapse the banners into a small pill and dismiss the dismissible ones, and both choices are remembered. Banner edits reach open tabs live, in each user's language. Inspired by Broadcast Toasts by G30.
 """
@@ -514,7 +514,9 @@ LOADER_SCRIPT = r"""
   var lastRenderKey = '';
   var collapseTimer = null;
   var anchored = false;
-  var inflight = false;
+  var wasInChat = false;
+  var needsSync = true;
+  var activeSync = null;
   var syncAgain = false;
   var syncTimer = null;
   var lastToken = null;
@@ -731,7 +733,12 @@ LOADER_SCRIPT = r"""
     });
   }
 
+  function isAuthPage() {
+    return location.pathname === '/auth' || location.pathname.lastIndexOf('/auth/', 0) === 0;
+  }
+
   function anchor() {
+    if (isAuthPage()) return null;
     var chatNav = document.querySelector('#new-chat-button ~ nav');
     if (!chatNav) return null;
     var pane = document.getElementById('chat-pane');
@@ -758,16 +765,30 @@ LOADER_SCRIPT = r"""
 
   function place() {
     placeQueued = false;
+    var target = anchor();
+    var hasTarget = Boolean(target);
+    var enteringChat = hasTarget && !wasInChat;
+    wasInChat = hasTarget;
     var current = token();
-    if (current !== lastToken) {
-      lastToken = current;
-      sync();
+    var tokenChanged = current !== lastToken;
+    lastToken = current;
+    if (!target || tokenChanged) cancelSync();
+    if (isAuthPage() || tokenChanged) {
+      needsSync = true;
+      if (banners.length) {
+        banners = [];
+        render();
+      }
     }
-    var target = root && root.childNodes.length ? anchor() : null;
+    if (target && (tokenChanged || (enteringChat && needsSync))) sync();
+    var hasContent = Boolean(target && root && root.childNodes.length);
     // Pick up dismissals made in Open WebUI's own banners in this tab.
-    if (target && !anchored) render();
-    anchored = Boolean(target);
-    if (!target || !root.childNodes.length) {
+    if (hasContent && !anchored) {
+      render();
+      hasContent = Boolean(root.childNodes.length);
+    }
+    anchored = hasContent;
+    if (!hasContent) {
       if (root && root.parentNode) {
         root.parentNode.removeChild(root);
         root.querySelectorAll('.obb-enter').forEach(function (element) { element.classList.remove('obb-enter'); });
@@ -1006,35 +1027,65 @@ LOADER_SCRIPT = r"""
     schedulePlace();
   }
 
-  function sync() {
+  function clearSyncTimer() {
     if (syncTimer) {
       clearTimeout(syncTimer);
       syncTimer = null;
     }
-    var auth = token();
-    if (!auth) {
-      banners = [];
-      render();
+  }
+
+  function cancelSync() {
+    clearSyncTimer();
+    syncAgain = false;
+    if (activeSync) {
+      var pending = activeSync;
+      activeSync = null;
+      pending.abort();
+    }
+  }
+
+  function sync() {
+    needsSync = true;
+    if (!anchor()) {
+      cancelSync();
       return;
     }
-    if (inflight) {
+    clearSyncTimer();
+    if (activeSync) {
       syncAgain = true;
       return;
     }
-    inflight = true;
+    var currentSync = new AbortController();
+    activeSync = currentSync;
+    var auth = token();
     fetch('/api/v1/configs/banners', {
-      headers: { Authorization: 'Bearer ' + auth },
-      cache: 'no-store'
+      headers: auth ? { Authorization: 'Bearer ' + auth } : {},
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: currentSync.signal
     })
-      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(function (res) {
+        if (activeSync !== currentSync || !anchor()) return null;
+        if (res.status === 401) {
+          cancelSync();
+          if (banners.length) {
+            banners = [];
+            render();
+          }
+          return null;
+        }
+        return res.ok ? res.json() : null;
+      })
       .then(function (data) {
-        if (!Array.isArray(data)) return;
+        if (activeSync !== currentSync || !anchor() || !Array.isArray(data)) return;
+        needsSync = Boolean(syncAgain || syncTimer);
         banners = data;
         render();
       })
       .catch(function () {})
       .then(function () {
-        inflight = false;
+        if (activeSync !== currentSync) return;
+        activeSync = null;
         if (syncAgain) {
           syncAgain = false;
           sync();
@@ -1045,6 +1096,7 @@ LOADER_SCRIPT = r"""
   // Spread over a short window so an edit does not hit the server with every tab at once.
   function scheduleSync() {
     if (syncTimer) return;
+    needsSync = true;
     syncTimer = setTimeout(function () {
       syncTimer = null;
       sync();
@@ -1087,7 +1139,7 @@ LOADER_SCRIPT = r"""
 
   function start() {
     lastToken = token();
-    sync();
+    place();
     new MutationObserver(schedulePlace).observe(document.body, { childList: true, subtree: true });
     new MutationObserver(function () { if (banners.length) render(); })
       .observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] });
