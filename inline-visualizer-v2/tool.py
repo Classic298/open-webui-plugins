@@ -3,7 +3,7 @@ title: Inline Visualizer
 author: Classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
-version: 2.2.5
+version: 2.2.6
 required_open_webui_version: 0.10.2
 description: Renders interactive HTML/SVG visualizations inline in chat. Requires "iframe Sandbox Allow Same Origin" to be enabled in Open WebUI Settings -> Preferences (Settings -> Interface on Open WebUI 0.13.5 and older). For design instructions, the model should call view_skill("visualize").
 """
@@ -15,7 +15,7 @@ from typing import Literal
 # Build marker embedded into the rendered iframe so the running
 # version can be verified at runtime (search DevTools for
 # `data-iv-build` on <html>).  Keep in sync with the frontmatter version.
-_IV_BUILD = "2.2.5"
+_IV_BUILD = "2.2.6"
 
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 
 THEME_CSS = """
 :root {
+  color-scheme: light;
   --color-text-primary: #1F2937;
   --color-text-secondary: #6B7280;
   --color-text-tertiary: #9CA3AF;
@@ -103,6 +104,7 @@ THEME_CSS = """
   --select-arrow: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'><path d='M3 4.5l3 3 3-3' fill='none' stroke='%236B7280' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/></svg>");
 }
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --color-text-primary: #E5E7EB;
   --color-text-secondary: #9CA3AF;
   --color-text-tertiary: #6B7280;
@@ -3265,6 +3267,7 @@ STREAMING_OBSERVER_SCRIPT = """
       // parent.fetch runs under the parent page's CSP, so this works
       // even when the iframe's own connect-src is locked down.
       parent.fetch('/api/v1/chats/' + encodeURIComponent(chatId), {
+        credentials: 'same-origin',
         headers: token ? { 'Authorization': 'Bearer ' + token } : {}
       }).then(function(res) {
         return res.ok ? res.json() : null;
