@@ -3,7 +3,7 @@ title: Prune
 author: classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298/prune-open-webui
-version: 0.12.12
+version: 0.12.13
 required_open_webui_version: 0.14.0
 description: Automatic, throttled database and storage cleanup. Configure retention via Valves (0 = disabled); pruning runs event-driven on one worker only, throttled so a live instance stays responsive.
 """
@@ -17,6 +17,7 @@ description: Automatic, throttled database and storage cleanup. Configure retent
 
 import asyncio
 import threading
+from urllib.parse import urlsplit
 from pydantic import BaseModel, Field, ValidationError
 from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
 from fastapi import HTTPException
@@ -185,7 +186,7 @@ class PruneDataForm(BaseModel):
     knowledge_bases_age_field: str = "created_at"  # 'created_at' or 'updated_at'
     delete_orphaned_chats: bool = True
     # Shared exemptions: keep orphaned resources that a LIVING principal can
-    # still access (live user grant, existing group grant, or public '*').
+    # still access (live user, group, team, or public/anyone grant).
     exempt_shared_orphaned_knowledge_bases: bool = True
     exempt_shared_orphaned_models: bool = True
     exempt_shared_orphaned_prompts: bool = True
@@ -1906,6 +1907,9 @@ def _ensure_milvus_default_connection():
         log.debug(f"Could not establish Milvus default connection: {e}")
 
 
+_MILVUS_BM25_STAGING_SUFFIX = "_bm25_staging"
+
+
 class MilvusDatabaseCleaner(VectorDatabaseCleaner):
     """
     Milvus database cleanup implementation (standard mode).
@@ -1944,7 +1948,9 @@ class MilvusDatabaseCleaner(VectorDatabaseCleaner):
             prefix = f"{self.collection_prefix}_"
             prefix_len = len(self.collection_prefix) + 1
             for collection_name in all_collections:
-                if collection_name.startswith(prefix):
+                if collection_name.startswith(
+                    prefix
+                ) and not collection_name.endswith(_MILVUS_BM25_STAGING_SUFFIX):
                     # Extract the original name (remove prefix)
                     raw_name = collection_name[prefix_len:]
                     # Restore dashes (Milvus converts - to _)
@@ -1983,7 +1989,9 @@ class MilvusDatabaseCleaner(VectorDatabaseCleaner):
             prefix = f"{self.collection_prefix}_"
             prefix_len = len(self.collection_prefix) + 1
             for collection_name in all_collections:
-                if collection_name.startswith(prefix):
+                if collection_name.startswith(
+                    prefix
+                ) and not collection_name.endswith(_MILVUS_BM25_STAGING_SUFFIX):
                     # Extract the original name (remove prefix)
                     raw_name = collection_name[prefix_len:]
                     # Restore dashes (Milvus converts - to _)
@@ -3699,6 +3707,9 @@ from open_webui.models.functions import Function, Functions
 from open_webui.models.tools import Tool, Tools
 from open_webui.models.skills import Skill, Skills
 from open_webui.models.folders import Folder
+from open_webui.models.config import Config
+from open_webui.models.teams import Team
+from open_webui.models.tool_history import ToolHistory
 from open_webui.internal.db import get_async_db, get_async_db_context
 from open_webui.config import CACHE_DIR, UPLOAD_DIR, STORAGE_PROVIDER
 from open_webui.config import (
@@ -3770,6 +3781,30 @@ try:
     from open_webui.models.folder_views import FolderViewState
 except ImportError:
     FolderViewState = None
+try:
+    from open_webui.models.artifacts import Artifact
+except ImportError:
+    Artifact = None
+try:
+    from open_webui.models.artifact_history import ArtifactHistory
+except ImportError:
+    ArtifactHistory = None
+try:
+    from open_webui.models.canvases import Canvas
+except ImportError:
+    Canvas = None
+try:
+    from open_webui.models.notes import NoteHistory
+except ImportError:
+    NoteHistory = None
+try:
+    from open_webui.models.pins import delete_resource_pins
+except ImportError:
+    delete_resource_pins = None
+try:
+    from open_webui.utils.sessions import same_origin as _webui_same_origin
+except ImportError:
+    _webui_same_origin = None
 
 try:
     from open_webui.retrieval.vector.factory import VECTOR_DB_CLIENT, VECTOR_DB
@@ -3785,6 +3820,31 @@ except ImportError:
 
     def get_vector_db_client():
         return VECTOR_DB_CLIENT
+
+
+async def _is_same_origin(request: Request) -> bool:
+    if _webui_same_origin is not None:
+        return await _webui_same_origin(request)
+    site = request.headers.get("sec-fetch-site")
+    origin = request.headers.get("origin")
+    if site == "same-origin" and origin != "null":
+        return True
+    if site or not origin or origin == "null":
+        return False
+    webui_url = await Config.get("webui.url")
+    expected = urlsplit(webui_url or str(request.base_url))
+    return origin == f"{expected.scheme}://{expected.netloc}"
+
+
+async def _require_bearer_or_same_origin(request: Request) -> Optional[JSONResponse]:
+    if request.headers.get("authorization", "").lower().startswith("bearer "):
+        return None
+    if not await _is_same_origin(request):
+        return JSONResponse(
+            status_code=403,
+            content={"ok": False, "error": "Invalid request origin"},
+        )
+    return None
 
 
 def get_vector_db_client_or_none() -> Optional[VectorDBBase]:
@@ -3879,6 +3939,21 @@ async def get_first_user_id() -> Optional[str]:
     return await retry_on_db_lock(_query)
 
 
+async def get_folder_memory_author_ids() -> Set[str]:
+    """Return user IDs who authored memories stored inside folders."""
+
+    async def _query():
+        async with get_async_db_context() as db:
+            result = await db.execute(
+                select(Memory.user_id)
+                .where(Memory.folder_id.isnot(None), Memory.user_id.isnot(None))
+                .distinct()
+            )
+            return {str(row[0]) for row in result.fetchall()}
+
+    return await retry_on_db_lock(_query)
+
+
 async def get_memory_ids_by_user(
     active_user_ids: Optional[Set[str]] = None,
     *,
@@ -3886,24 +3961,47 @@ async def get_memory_ids_by_user(
 ):
     """Return {user_id: {memory_id, ...}} for reconciling memory vector points.
 
-    When active_user_ids is given, the result is keyed by exactly those users
-    (each with at least an empty set) so callers probe every active user's
-    memory collection, including users who deleted all of their memories.
+    When active_user_ids is given, the result includes every listed user (with
+    at least an empty set) plus any deleted authors who still own folder
+    memories, so callers keep those folder-memory vectors and probe them. With
+    return_orphan_count=True, deleted authors' account memory IDs are also
+    merged into existing result entries so preview counts them once.
     """
 
     async def _scan():
         result = {}
         orphan_rows = 0
-        if active_user_ids is not None:
-            result = {str(uid): set() for uid in active_user_ids}
+        orphan_account_ids: dict[str, Set[str]] = {}
+        preserved_user_ids = (
+            {str(uid) for uid in active_user_ids}
+            if active_user_ids is not None
+            else None
+        )
+        if preserved_user_ids is not None:
+            result = {uid: set() for uid in preserved_user_ids}
         async with get_async_db() as db:
-            async for mid, uid in stream_rows(db, Memory.id, Memory.user_id):
+            async for mid, uid, folder_id in stream_rows(
+                db, Memory.id, Memory.user_id, Memory.folder_id
+            ):
+                if uid is None:
+                    if folder_id is None and preserved_user_ids is not None:
+                        orphan_rows += 1
+                    continue
                 uid_str = str(uid)
-                if active_user_ids is not None and uid_str not in result:
-                    orphan_rows += 1
+                if preserved_user_ids is not None and uid_str not in preserved_user_ids:
+                    if folder_id is not None:
+                        result.setdefault(uid_str, set()).add(str(mid))
+                    else:
+                        orphan_rows += 1
+                        if return_orphan_count:
+                            orphan_account_ids.setdefault(uid_str, set()).add(str(mid))
                     continue
                 result.setdefault(uid_str, set()).add(str(mid))
         if return_orphan_count:
+            # Treat deleted users' account rows as known so they are not counted twice.
+            for uid_str, account_ids in orphan_account_ids.items():
+                if uid_str in result:
+                    result[uid_str] |= account_ids
             return result, orphan_rows
         return result
 
@@ -3961,42 +4059,56 @@ async def get_all_shared_resource_ids(
     *,
     expand_folders: bool = True,
 ) -> dict[str, Set[str]]:
-    """Batch-load shared resource ids for multiple resource_types in one query."""
+    """Batch-load shared resource ids for multiple resource_types."""
     out: dict[str, Set[str]] = {rt: set() for rt in resource_types}
     if AccessGrant is None or not resource_types:
         return out
     try:
         async with get_async_db_context() as db:
-            live_group_ids: Set[str] = set()
-            try:
-                result = await db.execute(select(Group.id))
-                live_group_ids = {str(row[0]) for row in result.fetchall()}
-            except _TABLE_MISSING_ERRORS as e:
-                if not _is_table_missing_error(e):
-                    raise
-
-            result = await db.execute(
-                select(
-                    AccessGrant.resource_type,
-                    AccessGrant.resource_id,
-                    AccessGrant.principal_type,
-                    AccessGrant.principal_id,
-                ).where(AccessGrant.resource_type.in_(resource_types))
-            )
-            for rtype, rid, ptype, pid in result.fetchall():
-                pid_str = str(pid)
-                if ptype == "user" and (pid_str == "*" or pid_str in active_user_ids):
-                    out[rtype].add(str(rid))
-                elif ptype == "group" and pid_str in live_group_ids:
-                    out[rtype].add(str(rid))
-            if expand_folders and "folder" in out and out["folder"]:
-                out["folder"] = await _get_folder_ids_with_subfolders(db, out["folder"])
-            return out
+            grants = (
+                await db.execute(
+                    select(
+                        AccessGrant.resource_type,
+                        AccessGrant.resource_id,
+                        AccessGrant.principal_type,
+                        AccessGrant.principal_id,
+                    ).where(AccessGrant.resource_type.in_(resource_types))
+                )
+            ).fetchall()
     except _TABLE_MISSING_ERRORS as e:
         if _is_table_missing_error(e):
             log.debug(f"access_grant table does not exist: {e}")
             return out
         raise
+
+    live_ids_by_type: dict[str, Set[str]] = {}
+    for model_cls, ptype_name in ((Group, "group"), (Team, "team")):
+        if not any(ptype == ptype_name for _rt, _rid, ptype, _pid in grants):
+            continue
+        try:
+            async with get_async_db_context() as lookup_db:
+                result = await lookup_db.execute(select(model_cls.id))
+                live_ids_by_type[ptype_name] = {
+                    str(row[0]) for row in result.fetchall()
+                }
+        except _TABLE_MISSING_ERRORS as e:
+            if not _is_table_missing_error(e):
+                raise
+            log.debug("%s table does not exist: %s", ptype_name, e)
+            live_ids_by_type[ptype_name] = set()
+
+    for rtype, rid, ptype, pid in grants:
+        pid_str = str(pid)
+        if ptype == "user" and (pid_str == "*" or pid_str in active_user_ids):
+            out[rtype].add(str(rid))
+        elif ptype in live_ids_by_type and pid_str in live_ids_by_type[ptype]:
+            out[rtype].add(str(rid))
+        elif ptype == "anyone" and pid_str == "*":
+            out[rtype].add(str(rid))
+    if expand_folders and "folder" in out and out["folder"]:
+        async with get_async_db_context() as db:
+            out["folder"] = await _get_folder_ids_with_subfolders(db, out["folder"])
+    return out
 
 
 async def get_shared_resource_ids(
@@ -4110,6 +4222,61 @@ async def get_preserved_note_ids(
     return preserved
 
 
+def _add_active_storage_path(active_paths: Set[str], path: Any) -> None:
+    if isinstance(path, str) and path:
+        active_paths.add(path)
+        active_paths.add(os.path.normpath(path))
+        # Basename covers paths stored before a DATA_DIR/UPLOAD_DIR move.
+        basename = re.split(r"[\\/]", path)[-1]
+        if basename:
+            active_paths.add(basename)
+
+
+def _collect_snapshot_file_paths(active_paths: Set[str], data: Any) -> None:
+    if not isinstance(data, dict):
+        return
+    files = data.get("files")
+    if not isinstance(files, list):
+        return
+    for entry in files:
+        if isinstance(entry, dict):
+            _add_active_storage_path(active_paths, entry.get("storage_path"))
+
+
+async def _collect_artifact_storage_paths(active_paths: Set[str]) -> None:
+    # Separate sessions so a missing table cannot abort a caller's transaction on Postgres.
+    if Artifact is not None:
+        try:
+            async with get_async_db_context() as db:
+                async for _aid, data, meta in stream_rows(
+                    db, Artifact.id, Artifact.data, Artifact.meta
+                ):
+                    _collect_snapshot_file_paths(active_paths, data)
+                    if isinstance(meta, dict):
+                        preview = meta.get("preview")
+                        if isinstance(preview, dict):
+                            _add_active_storage_path(
+                                active_paths, preview.get("storage_path")
+                            )
+        except _TABLE_MISSING_ERRORS as e:
+            if not _is_table_missing_error(e):
+                raise
+            log.debug("artifact table does not exist: %s", e)
+
+    if ArtifactHistory is not None:
+        try:
+            async with get_async_db_context() as db:
+                async for _hid, snapshot in stream_rows(
+                    db, ArtifactHistory.id, ArtifactHistory.snapshot
+                ):
+                    if isinstance(snapshot, dict):
+                        _collect_snapshot_file_paths(active_paths, snapshot.get("data"))
+        except _TABLE_MISSING_ERRORS as e:
+            if not _is_table_missing_error(e):
+                raise
+            log.debug("artifact_history table does not exist: %s", e)
+
+
 async def _scan_file_metadata(grace_hours: int) -> dict:
     """Single unordered sequential scan of the file table (avoids random UUID heap seeks)."""
     grace_cutoff = int(time.time()) - max(0, int(grace_hours or 0)) * 3600
@@ -4130,14 +4297,12 @@ async def _scan_file_metadata(grace_hours: int) -> dict:
             for fid, path, created_at, updated_at in rows:
                 fid_str = str(fid)
                 all_ids.add(fid_str)
-                if path:
-                    active_paths.add(path)
-                    active_paths.add(os.path.normpath(path))
-                    active_paths.add(os.path.basename(path))
+                _add_active_storage_path(active_paths, path)
                 if created_at is not None and created_at > grace_cutoff:
                     grace_protected_ids.add(fid_str)
                 if updated_at is not None and updated_at > grace_cutoff:
                     recent_ids.add(fid_str)
+    await _collect_artifact_storage_paths(active_paths)
     return {
         "all_ids": all_ids,
         "active_paths": active_paths,
@@ -4169,6 +4334,7 @@ async def get_current_active_ids(
 ) -> Tuple[Set[str], Set[str], Set[str]]:
     """Current (file row, preserved KB plus referenced web page, user) ids for the vector cleanup."""
     active_user_ids = await get_all_user_ids()
+    folder_memory_author_ids = await get_folder_memory_author_ids()
     active_kb_ids = await get_preserved_kb_ids(form_data, active_user_ids)
     if "hash_based_collections" not in referenced:  # one reference scan per run
         _, referenced["hash_based_collections"] = await get_active_file_ids(
@@ -4178,7 +4344,7 @@ async def get_current_active_ids(
     return (
         await get_all_file_row_ids(),
         active_kb_ids | referenced["hash_based_collections"],
-        active_user_ids,
+        active_user_ids | folder_memory_author_ids,
     )
 
 
@@ -5098,19 +5264,13 @@ async def count_orphaned_records(
                 orphan_folder_list = list(orphan_folder_ids)
                 for i in range(0, len(orphan_folder_list), 500):
                     chunk = orphan_folder_list[i : i + 500]
-                    async for _mid, mem_uid in stream_rows(
+                    async for (_mid,) in stream_rows(
                         db,
                         Memory.id,
-                        Memory.user_id,
                         filter_clause=Memory.folder_id.in_(chunk),
                     ):
                         _prog_tick()
-                        counted_as_orphaned = (
-                            form_data.delete_orphaned_memories
-                            and str(mem_uid) not in active_user_ids
-                        )
-                        if not counted_as_orphaned:
-                            counts["folder_memories"] += 1
+                        counts["folder_memories"] += 1
 
             # Count orphaned chat_messages (chat_id references a chat that no longer exists)
             if form_data.delete_orphaned_chat_messages:
@@ -5670,15 +5830,9 @@ async def _get_active_file_paths() -> Set[str]:
     async with get_async_db_context() as db:
         active_paths: Set[str] = set()
         async for _fid, path in stream_rows(db, File.id, File.path):
-            if path:
-                active_paths.add(path)
-                active_paths.add(os.path.normpath(path))
-                # Basename too: after a DATA_DIR/UPLOAD_DIR migration every
-                # row carries the old prefix; exact-path matching would then
-                # classify ALL local uploads as orphans. Open WebUI's own
-                # local delete/get resolve by basename as well.
-                active_paths.add(os.path.basename(path))
-        return active_paths
+            _add_active_storage_path(active_paths, path)
+    await _collect_artifact_storage_paths(active_paths)
+    return active_paths
 
 
 async def count_orphaned_uploads(
@@ -6461,7 +6615,7 @@ async def get_active_file_ids(
                     else non_null_filter
                 )
                 async with get_async_db() as db:
-                    total = await _count_rows(db, table)
+                    total = await _count_rows(db, table, filter_clause=extra_filter)
                     _prog_stage(label, total)
                     chunk = []
                     chunk_bytes = 0
@@ -6581,6 +6735,55 @@ async def get_active_file_ids(
                 Note,
                 Note.id,
                 [Note.data],
+            )
+
+        if NoteHistory is not None:
+            await scan_text_refs(
+                "Scanning note history",
+                NoteHistory,
+                NoteHistory.id,
+                [NoteHistory.snapshot],
+            )
+
+        if Canvas is not None:
+            await scan_text_refs(
+                "Scanning canvases",
+                Canvas,
+                Canvas.id,
+                [Canvas.data],
+            )
+
+        if hasattr(Tool, "meta"):
+            await scan_text_refs(
+                "Scanning tools",
+                Tool,
+                Tool.id,
+                [Tool.meta],
+            )
+
+        await scan_text_refs(
+            "Scanning tool history",
+            ToolHistory,
+            ToolHistory.id,
+            [ToolHistory.snapshot],
+        )
+
+        await scan_text_refs(
+            "Scanning connection icons",
+            Config,
+            Config.key,
+            [Config.value],
+            extra_filter=Config.key.in_(
+                ("tool_server.connections", "openai.api_configs", "ollama.api_configs")
+            ),
+        )
+
+        if SharedChat is not None and hasattr(SharedChat, "chat"):
+            await scan_text_refs(
+                "Scanning shared chats",
+                SharedChat,
+                SharedChat.id,
+                [SharedChat.chat],
             )
 
         await scan_text_refs(
@@ -7025,19 +7228,63 @@ async def delete_inactive_users(
                     await delete_user_automations(user_id, db=db)
 
                     # Removed before the user, so a failed delete is retried next pass
-                    if not (
-                        await OAuthSessions.delete_sessions_by_user_id(user_id, db=db)
-                        and await Memories.delete_memories_by_user_id(user_id, db=db)
-                    ):
+                    oauth_deleted = await OAuthSessions.delete_sessions_by_user_id(
+                        user_id, db=db
+                    )
+                    if not oauth_deleted:
                         log.error(
-                            f"Failed to delete OAuth sessions or memories of user {user_id}; user kept"
+                            "Failed to delete OAuth sessions of user %s; user kept",
+                            user_id,
+                        )
+                        await _pace()
+                        continue
+                    # Direct SQL keeps folder memories on v0.14.0 too.
+                    try:
+                        user_memories = (
+                            await db.execute(
+                                select(Memory.id, Memory.folder_id).where(
+                                    Memory.user_id == user_id
+                                )
+                            )
+                        ).all()
+                        account_memory_ids = [
+                            str(mid)
+                            for mid, folder_id in user_memories
+                            if folder_id is None
+                        ]
+                        has_folder_memories = len(account_memory_ids) != len(
+                            user_memories
+                        )
+                        if account_memory_ids:
+                            await db.execute(
+                                delete(Memory).where(
+                                    Memory.user_id == user_id,
+                                    Memory.folder_id.is_(None),
+                                )
+                            )
+                            await db.commit()
+                    except Exception as e:
+                        await db.rollback()
+                        log.error(
+                            "Failed to delete account memories for user %s; user kept: %s",
+                            user_id,
+                            e,
                         )
                         await _pace()
                         continue
                     if vector_cleaner is not None:
-                        await asyncio.to_thread(
-                            vector_cleaner.delete_collection, f"user-memory-{user_id}"
-                        )
+                        if has_folder_memories:
+                            for i in range(0, len(account_memory_ids), 500):
+                                await asyncio.to_thread(
+                                    vector_cleaner.delete_memories,
+                                    user_id,
+                                    account_memory_ids[i : i + 500],
+                                )
+                        else:
+                            await asyncio.to_thread(
+                                vector_cleaner.delete_collection,
+                                f"user-memory-{user_id}",
+                            )
 
                     if await Auths.delete_auth_by_id(user_id, db=db):
                         deleted_count += 1
@@ -7340,7 +7587,11 @@ async def delete_orphaned_memory_rows(active_user_ids) -> int:
             batch = []
             owner_checks = {}
             async for mem_id, mem_uid in _stream_orphan_rows_by_owner(
-                db, Memory, Memory.user_id, active_user_ids
+                db,
+                Memory,
+                Memory.user_id,
+                active_user_ids,
+                extra_filter=Memory.folder_id.is_(None),
             ):
                 if await _owner_is_gone(mem_uid, active_user_ids, owner_checks, db=db):
                     batch.append(mem_id)
@@ -7523,11 +7774,12 @@ async def run_prune(form_data: PruneDataForm) -> dict:
             )
             _prog_stage("Scanning vector collections")
             all_kb_ids = set(kb_user_map)
+            folder_memory_author_ids = await get_folder_memory_author_ids()
             orphaned_vector_collections = await asyncio.to_thread(
                 vector_cleaner.count_orphaned_collections,
                 all_file_row_ids,
                 all_kb_ids | hash_based_collections,
-                all_user_ids,
+                all_user_ids | folder_memory_author_ids,
             )
             _prog_stage("Checking the knowledge-base search index")
             orphaned_kb_metadata = (
@@ -7977,6 +8229,8 @@ async def run_prune(form_data: PruneDataForm) -> dict:
                                 FolderViewState.folder_id.in_(folder_batch)
                             )
                         )
+                    if delete_resource_pins is not None:
+                        await delete_resource_pins("folder", folder_batch, db)
                     n_del = result.rowcount or 0
                     folders_deleted += n_del
                     deleted_others += n_del
@@ -8237,10 +8491,11 @@ async def run_prune(form_data: PruneDataForm) -> dict:
         # left their vector point behind).
         if form_data.delete_orphaned_memories:
             await delete_orphaned_memory_rows(active_user_ids)
-            _prog_stage("Reconciling memory embeddings", len(active_user_ids))
+            memory_user_ids = active_user_ids | await get_folder_memory_author_ids()
+            _prog_stage("Reconciling memory embeddings", len(memory_user_ids))
             deleted_mem = await asyncio.to_thread(
                 vector_cleaner.cleanup_orphaned_memories,
-                active_user_ids,
+                memory_user_ids,
                 _blocking_on_loop(get_memory_ids_by_user),
             )
             if deleted_mem > 0:
@@ -8693,7 +8948,7 @@ def asset_register(
 # manual admin UI + API (same deletion engine as the automatic passes)
 # ============================================================================
 
-PLUGIN_VERSION = "0.12.12"
+PLUGIN_VERSION = "0.12.13"
 MAX_RUN_LOG_LINES = 4000
 MAX_RUNS_KEPT = 20
 
@@ -9618,25 +9873,14 @@ def mount_routes(app, settings: dict):
 
     @router.post(f"{prefix}/api/preview", include_in_schema=False)
     async def preview(request: Request, body: dict, user=Depends(get_active_admin)):
-        # Same bearer requirement as execute: preview is not destructive but
-        # it takes the global run lock and scans the whole database. Runs in
-        # the background like execute; poll the run for progress and result.
-        if not request.headers.get("authorization", "").lower().startswith("bearer "):
-            return JSONResponse(
-                status_code=403,
-                content={"ok": False, "error": "Bearer token required"},
-            )
+        if rejected := await _require_bearer_or_same_origin(request):
+            return rejected
         return await _start_manual_run(body, user, dry_run=True)
 
     @router.post(f"{prefix}/api/execute", include_in_schema=False)
     async def execute(request: Request, body: dict, user=Depends(get_active_admin)):
-        # CSRF hardening: the UI always sends a Bearer header; never accept
-        # cookie-only auth for the destructive endpoint.
-        if not request.headers.get("authorization", "").lower().startswith("bearer "):
-            return JSONResponse(
-                status_code=403,
-                content={"ok": False, "error": "Bearer token required"},
-            )
+        if rejected := await _require_bearer_or_same_origin(request):
+            return rejected
         return await _start_manual_run(body, user, dry_run=False)
 
     @router.get(f"{prefix}/api/runs/{{run_id}}/details", include_in_schema=False)
@@ -9648,12 +9892,20 @@ def mount_routes(app, settings: dict):
         page_size: int = 50,
         user=Depends(get_active_admin),
     ):
-        # Same bearer requirement as preview: whole-database scans must not
-        # be reachable with cookie-only auth. The UI always sends the header.
         if not request.headers.get("authorization", "").lower().startswith("bearer "):
-            return JSONResponse(
-                status_code=403, content={"error": "Bearer token required"}
+            if request.headers.get("x-prune-client") != "browser":
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": "Missing required browser request header"},
+                )
+            # Plain-HTTP LAN GETs omit Origin and Sec-Fetch-Site.
+            has_no_origin_headers = not any(
+                key in request.headers for key in ("origin", "sec-fetch-site")
             )
+            if not (has_no_origin_headers or await _is_same_origin(request)):
+                return JSONResponse(
+                    status_code=403, content={"error": "Invalid request origin"}
+                )
         run = await asyncio.to_thread(_redis_load_run, run_id)
         if run is None or run["mode"] != "preview" or run["status"] != "done":
             return JSONResponse(status_code=404, content={"error": "Preview not found"})
@@ -9673,11 +9925,8 @@ def mount_routes(app, settings: dict):
 
     @router.post(f"{prefix}/api/runs/{{run_id}}/cancel", include_in_schema=False)
     async def cancel_run(request: Request, run_id: str, user=Depends(get_active_admin)):
-        # Bearer-gated like preview/execute: a state-changing control on the run.
-        if not request.headers.get("authorization", "").lower().startswith("bearer "):
-            return JSONResponse(
-                status_code=403, content={"ok": False, "error": "Bearer token required"}
-            )
+        if rejected := await _require_bearer_or_same_origin(request):
+            return rejected
         run = await asyncio.to_thread(_redis_load_run, run_id)
         if run is None:
             return JSONResponse(
@@ -9816,7 +10065,7 @@ class Event:
         )
         inactive_user_days: int = Field(
             default=0,
-            description="\u26a0\ufe0f Delete user accounts inactive for this many days (0 = never), with their chats, automations, memories and OAuth sign-ins. Files they uploaded that other users still rely on are kept.",
+            description="\u26a0\ufe0f Delete user accounts inactive for this many days (0 = never), with their chats, automations, account memories and OAuth sign-ins. Memories they added to folders stay with those folders, and files they uploaded that other users still rely on are kept.",
         )
         exempt_admin_users: bool = Field(
             default=True,
@@ -9839,7 +10088,7 @@ class Event:
         )
         exempt_shared_orphaned_knowledge_bases: bool = Field(
             default=True,
-            description="\u21b3 Keep them, files included, when a living user, an existing group or a public grant can still access them.",
+            description="\u21b3 Keep them, files included, when a living user, an existing group, a team or a public grant can still access them.",
         )
         delete_orphaned_knowledge_base_metadata: bool = Field(
             default=True,
@@ -9851,14 +10100,14 @@ class Event:
         )
         delete_orphaned_memories: bool = Field(
             default=False,
-            description="Off by default: memory reconciliation probes each user's vector collection one by one (~1 min/user without dedicated DB indexes, so 1000 users can take 1000+ min on a constrained database). When on, removes leftover embeddings whose memory entry is gone, plus the stored memories of deleted users.\n\n---\n\n#### 🧰 Orphaned: Workspace",
+            description="Off by default: memory reconciliation probes each user's vector collection one by one (~1 min/user without dedicated DB indexes, so 1000 users can take 1000+ min on a constrained database). When on, removes leftover embeddings whose memory entry is gone, plus the account memories of deleted users (memories they added to folders stay with those folders).\n\n---\n\n#### 🧰 Orphaned: Workspace",
         )
         delete_orphaned_prompts: bool = Field(
             default=True, description="Delete prompts that belonged to deleted users."
         )
         exempt_shared_orphaned_prompts: bool = Field(
             default=True,
-            description="\u21b3 Keep them when a living user, an existing group or a public grant can still access them.",
+            description="\u21b3 Keep them when a living user, an existing group, a team or a public grant can still access them.",
         )
         delete_orphaned_models: bool = Field(
             default=True,
@@ -9866,14 +10115,14 @@ class Event:
         )
         exempt_shared_orphaned_models: bool = Field(
             default=True,
-            description="\u21b3 Keep them when a living user, an existing group or a public grant can still access them.",
+            description="\u21b3 Keep them when a living user, an existing group, a team or a public grant can still access them.",
         )
         delete_orphaned_tools: bool = Field(
             default=False, description="Delete tools that belonged to deleted users."
         )
         exempt_shared_orphaned_tools: bool = Field(
             default=True,
-            description="\u21b3 Keep them when a living user, an existing group or a public grant can still access them.",
+            description="\u21b3 Keep them when a living user, an existing group, a team or a public grant can still access them.",
         )
         delete_orphaned_functions: bool = Field(
             default=False,
@@ -9884,7 +10133,7 @@ class Event:
         )
         exempt_shared_orphaned_skills: bool = Field(
             default=True,
-            description="\u21b3 Keep them when a living user, an existing group or a public grant can still access them.\n\n---\n\n#### 🗂 Orphaned: Notes, Folders & Automations",
+            description="\u21b3 Keep them when a living user, an existing group, a team or a public grant can still access them.\n\n---\n\n#### 🗂 Orphaned: Notes, Folders & Automations",
         )
         delete_orphaned_notes: bool = Field(
             default=True,
@@ -9892,7 +10141,7 @@ class Event:
         )
         exempt_shared_orphaned_notes: bool = Field(
             default=True,
-            description="\u21b3 Keep them when a living user, an existing group or a public grant can still access them.",
+            description="\u21b3 Keep them when a living user, an existing group, a team or a public grant can still access them.",
         )
         delete_orphaned_folders: bool = Field(
             default=True,
@@ -9900,7 +10149,7 @@ class Event:
         )
         exempt_shared_orphaned_folders: bool = Field(
             default=True,
-            description="\u21b3 Keep them, with their subfolders and the deleted users' notes inside, when a living user, an existing group or a public grant can still access them.",
+            description="\u21b3 Keep them, with their subfolders and the deleted users' notes inside, when a living user, an existing group, a team or a public grant can still access them.",
         )
         delete_orphaned_automations: bool = Field(
             default=True,
@@ -10313,9 +10562,11 @@ border:1px solid var(--border-strong);background:var(--surface-2);color:var(--te
 
 <script>
 const PREFIX = document.body.dataset.prefix;
-const token = localStorage.getItem('token');
+const SESSION_EXPIRED_MSG='Session expired. Reopen Open WebUI and sign in again.';
+const SESSION_LOCK_KEY='webui-session-lock';
+const SESSION_REQ_KEY='webui-session-request-id';
 
-const KEEP_SHARED_TIP={keeps:'Kept when a living user, an existing group or a public grant can still access it.',
+const KEEP_SHARED_TIP={keeps:'Kept when a living user, an existing group, a team or a public grant can still access it.',
  deletes:'With this off, it is deleted even while others still use it.'};
 
 const SECTIONS = [
@@ -10360,8 +10611,8 @@ const SECTIONS = [
  {title:'👤 Inactive Users', fields:[
   {k:'delete_inactive_users_days',t:'num',label:'Delete users inactive for',unit:'days',
    desc:'DESTRUCTIVE: deletes accounts. Empty = off.',
-   tip:{deletes:'Accounts whose last activity is older than this many days, with their login, chats, automations, memories, OAuth sign-ins and group memberships. Their notes, knowledge bases, prompts, models, folders, tools, functions, skills and channels go in the same run only when the matching orphaned option below is on.',
-    keeps:'Admins and pending users while their toggles are on. Their files stay while a chat (tool results included), knowledge base, note, folder, channel, model, saved model version or profile banner still uses them.',
+   tip:{deletes:'Accounts whose last activity is older than this many days, with their login, chats, automations, account memories, OAuth sign-ins and group and team memberships. Memories they added to folders stay with those folders. Their notes, knowledge bases, prompts, models, folders, tools, functions, skills and channels go in the same run only when the matching orphaned option below is on.',
+    keeps:'Admins and pending users while their toggles are on. Their files stay while a chat (tool results included), shared chat, knowledge base, note, saved note version, canvas, artifact, saved artifact version or preview, folder, channel, model, saved model version, tool icon, saved tool version, connection icon or profile banner still uses them.',
     example:'365 deletes an account last active more than a year ago, chats included.'}},
   {k:'exempt_admin_users',t:'chk',def:true,label:'Never delete admins',
    desc:'Strongly recommended.',
@@ -10386,10 +10637,10 @@ const SECTIONS = [
     keeps:'Shared ones while the toggle below is on. Turning this off keeps their files and vectors too.'}},
   {k:'exempt_shared_orphaned_knowledge_bases',t:'chk',def:true,parent:'delete_orphaned_knowledge_bases',label:'↳ Keep shared ones, files included',
    desc:'Shared knowledge bases stay, with all their files.',
-   tip:{keeps:'A knowledge base a living user, an existing group or a public grant can still access, with all its files and vectors.',
+   tip:{keeps:'A knowledge base a living user, an existing group, a team or a public grant can still access, with all its files and vectors.',
     deletes:'With this off, it is deleted even while others still use it.',
-    note:'Grants to deleted users or to groups that no longer exist do not count.',
-    example:'A team knowledge base created by someone who left stays while the team group can still open it.'}},
+    note:'Grants to deleted users or to groups or teams that no longer exist do not count.',
+    example:'A team knowledge base created by someone who left stays while the team can still open it.'}},
   {k:'delete_orphaned_kb_metadata',t:'chk',def:true,label:'Leftover search-index entries',
    desc:'Search entries whose knowledge base is gone.',
    tip:{deletes:'Every knowledge base has one hidden embedding used for searching across knowledge bases; this removes entries whose knowledge base is gone.',keeps:'Entries of every existing knowledge base.'}},
@@ -10399,8 +10650,8 @@ const SECTIONS = [
     keeps:'The files themselves (only their chunks go), and files touched inside the grace window.',
     note:'On Milvus and Qdrant the check loads each knowledge base’s chunks.'}},
   {k:'delete_orphaned_memories',t:'chk',def:false,label:'Orphaned memories',
-   desc:'Leftover memory embeddings and memories of deleted users.',
-   tip:{deletes:'Leftover memory embeddings whose entry was deleted, and the stored memories of deleted users.',keeps:'Memories of every existing user.'},
+   desc:'Leftover memory embeddings and account memories of deleted users.',
+   tip:{deletes:'Leftover memory embeddings whose entry was deleted, and the account memories of deleted users.',keeps:'Memories of every existing user, and memories deleted users added to folders (those go only when the folder is deleted).'},
    warn:'Not recommended yet: memory scanning runs per-user (~1 min each without DB indexes), so ~1000 users can take 1000+ minutes on a constrained database.'},
  ]},
  {title:'🧰 Orphaned: Workspace', fields:[
@@ -10425,15 +10676,15 @@ const SECTIONS = [
  ]},
  {title:'🗂️ Orphaned: Notes, Folders & Automations', fields:[
   {k:'delete_orphaned_notes',t:'chk',def:true,label:'Notes of deleted users',desc:'Notes whose owner account no longer exists.',
-   tip:{deletes:'Notes whose owner account no longer exists.',keeps:'Shared ones while the toggle below is on, and notes inside a folder a living user owns or that is still shared with a living user, an existing group or everyone. A shared folder only keeps its notes while "Folders of deleted users" is off or its "Keep shared ones" is on.'}},
+   tip:{deletes:'Notes whose owner account no longer exists.',keeps:'Shared ones while the toggle below is on, and notes inside a folder a living user owns or that is still shared with a living user, an existing group, a team or everyone. A shared folder only keeps its notes while "Folders of deleted users" is off or its "Keep shared ones" is on.'}},
   {k:'exempt_shared_orphaned_notes',t:'chk',def:true,parent:'delete_orphaned_notes',label:'↳ Keep shared ones',
    desc:'Notes others can still read stay.',
-   tip:{keeps:'Kept when shared directly with a living user, an existing group or everyone.',deletes:'With this off, a note shared directly is deleted even while others still read it. Notes inside a kept folder stay either way.'}},
+   tip:{keeps:'Kept when shared directly with a living user, an existing group, a team or everyone.',deletes:'With this off, a note shared directly is deleted even while others still read it. Notes inside a kept folder stay either way.'}},
   {k:'delete_orphaned_folders',t:'chk',def:true,label:'Folders of deleted users',desc:'Chat folders whose owner account no longer exists.',
    tip:{deletes:'Chat folders whose owner account no longer exists, and the memories filed in them.',keeps:'Folders below a folder a living user owns, and shared ones while the toggle below is on.'}},
   {k:'exempt_shared_orphaned_folders',t:'chk',def:true,parent:'delete_orphaned_folders',label:'↳ Keep shared ones',
    desc:'Shared folders stay, with their subfolders and the notes inside.',
-   tip:{keeps:'Kept, subfolders included, when a living user, an existing group or a public grant can still access them, and so are deleted users’ notes inside them.',deletes:'With this off, they are deleted even while others still use them, and deleted users’ notes inside them are no longer kept.'}},
+   tip:{keeps:'Kept, subfolders included, when a living user, an existing group, a team or a public grant can still access them, and so are deleted users’ notes inside them.',deletes:'With this off, they are deleted even while others still use them, and deleted users’ notes inside them are no longer kept.'}},
   {k:'delete_orphaned_automations',t:'chk',def:true,label:'Automations of deleted users',desc:'Automations and their run history.',
    tip:{deletes:'Automations whose owner account no longer exists, and their run history.',keeps:'Automations of every existing user.'}},
  ]},
@@ -10722,12 +10973,173 @@ function resetConfig(){
   msg('Reset to defaults.');
 }
 
-async function api(path,opts={}){
-  const r=await fetch(PREFIX+path,{...opts,headers:{
-    'Content-Type':'application/json','Authorization':'Bearer '+token,...(opts.headers||{})}});
-  if(r.status===401||r.status===403) throw new Error('Not authorized: admin session required.');
+function newUuid(){
+  if(typeof crypto!=='undefined'&&crypto.randomUUID)return crypto.randomUUID();
+  const bytes=new Uint8Array(16);crypto.getRandomValues(bytes);
+  bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
+  const hex=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+  return hex.slice(0,8)+'-'+hex.slice(8,12)+'-'+hex.slice(12,16)+'-'+hex.slice(16,20)+'-'+hex.slice(20);
+}
+const sessionSleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
+function readSessionLock(){
+  try{return JSON.parse(localStorage.getItem(SESSION_LOCK_KEY)||'null');}catch{return null;}
+}
+async function withSessionLock(operation){
+  if(typeof navigator!=='undefined'&&navigator.locks){
+    return navigator.locks.request('webui-session',operation);
+  }
+  const id=newUuid();
+  const release=()=>{
+    const holder=readSessionLock();
+    if(holder&&holder.id===id){try{localStorage.removeItem(SESSION_LOCK_KEY);}catch{}}
+  };
+  window.addEventListener('pagehide',release);
+  for(;;){
+    const holder=readSessionLock();
+    if(!holder||!Number.isFinite(holder.expires)||holder.expires<Date.now()){
+      try{localStorage.setItem(SESSION_LOCK_KEY,JSON.stringify({id,expires:Date.now()+15000}));}catch{break;}
+      await sessionSleep(50);
+      const current=readSessionLock();
+      if(!current||current.id===id)break;
+    }
+    await sessionSleep(50+Math.random()*100);
+  }
+  try{return await operation();}
+  finally{window.removeEventListener('pagehide',release);release();}
+}
+async function signBrowserChallenge(detail){
+  if(!detail||detail.register||!/^[a-f0-9]{64}$/.test(detail.challenge))return null;
+  if(typeof indexedDB==='undefined'||typeof crypto==='undefined'||!crypto.subtle)return null;
+  let db;
+  try{
+    db=await new Promise((resolve,reject)=>{
+      let aborted=false;
+      const request=indexedDB.open('webui-session-binding',1);
+      request.onupgradeneeded=event=>{
+        aborted=true;
+        event.target.transaction.abort();
+      };
+      request.onsuccess=()=>resolve(request.result);
+      request.onerror=()=>aborted?resolve(undefined):reject(request.error);
+    });
+    if(!db)return null;
+    const keys=await new Promise((resolve,reject)=>{
+      const request=db.transaction('keys').objectStore('keys').get('browser');
+      request.onsuccess=()=>resolve(request.result);
+      request.onerror=()=>reject(request.error);
+    });
+    if(!keys||!keys.privateKey)return null;
+    const signature=await crypto.subtle.sign(
+      {name:'ECDSA',hash:'SHA-256'},
+      keys.privateKey,
+      new TextEncoder().encode(detail.challenge)
+    );
+    return {
+      issued_at:detail.issued_at,
+      signature:btoa(String.fromCharCode(...new Uint8Array(signature)))
+    };
+  }catch{return null;}
+  finally{if(db)db.close();}
+}
+let sessionRenewal=null;
+let loggedOut=false;
+function renewBrowserSession(){
+  if(loggedOut)return Promise.resolve(false);
+  if(sessionRenewal)return sessionRenewal;
+  sessionRenewal=withSessionLock(async()=>{
+    if(loggedOut)return false;
+    let request_id;
+    try{
+      request_id=localStorage.getItem(SESSION_REQ_KEY)||newUuid();
+      localStorage.setItem(SESSION_REQ_KEY,request_id);
+    }catch{request_id=newUuid();}
+    const post=proof=>fetch('/api/v1/auths/sessions/refresh/browser',{
+      method:'POST',credentials:'same-origin',cache:'no-store',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({request_id,proof})
+    });
+    const send=async()=>{
+      const response=await post();
+      if(response.status!==428||loggedOut)return response;
+      const body=await response.json().catch(()=>({}));
+      const proof=await signBrowserChallenge(body.detail);
+      if(!proof||loggedOut)return null;
+      return post(proof);
+    };
+    const response=await send().catch(error=>{
+      if(loggedOut)return null;
+      if(error instanceof TypeError)return send();
+      throw error;
+    });
+    if(loggedOut||!response)return false;
+    if(response.status===404){
+      try{localStorage.removeItem(SESSION_REQ_KEY);}catch{}
+      return false;
+    }
+    if(response.status===401)return false;
+    if(!response.ok)throw new Error('Session refresh failed ('+response.status+')');
+    try{localStorage.removeItem(SESSION_REQ_KEY);}catch{}
+    return Boolean(await response.json().catch(()=>null));
+  }).finally(()=>{sessionRenewal=null;});
+  return sessionRenewal;
+}
+function markLoggedOut(){
+  loggedOut=true;
+  const modal=document.getElementById('confirmModal');
+  if(modal)modal.hidden=true;
+  ['btnPreview','btnExecute','btnCancel','confirmOk'].forEach(id=>{const el=document.getElementById(id);if(el)el.disabled=true;});
+}
+async function initActivityReporting(){
+  let lastReport=-Infinity;
+  const channel=typeof BroadcastChannel!=='undefined'?new BroadcastChannel('webui-session'):null;
+  if(channel){
+    window.addEventListener('pagehide',()=>channel.close());
+    channel.onmessage=({data})=>{
+      if(data==='activity'){lastReport=performance.now();return;}
+      if(data==='logout'){markLoggedOut();msg(SESSION_EXPIRED_MSG);return;}
+      if(data==='login'){location.reload();}
+    };
+  }
+  try{
+    const response=await fetch('/api/config',{credentials:'same-origin',cache:'no-store'});
+    if(!response.ok)return;
+    const config=await response.json().catch(()=>null);
+    const timeoutSec=config&&config.features&&config.features.browser_session_idle_timeout;
+    if(!(timeoutSec>0))return;
+    const interval=Math.min(60000,(timeoutSec*1000)/4);
+    const report=async event=>{
+      if(loggedOut||!event.isTrusted||document.hidden)return;
+      const now=performance.now();
+      if(now-lastReport<interval)return;
+      lastReport=now;
+      try{
+        const res=await fetch('/api/v1/auths/sessions/activity',{
+          method:'POST',credentials:'same-origin',cache:'no-store'
+        });
+        if(res.ok&&channel)channel.postMessage('activity');
+      }catch{lastReport=now-interval+1000;}
+    };
+    for(const name of ['pointerdown','keydown','wheel','touchmove']){
+      window.addEventListener(name,report,{capture:true,passive:true});
+    }
+  }catch{}
+}
+
+async function api(path,opts={},retried=false){
+  if(loggedOut){const err=new Error(SESSION_EXPIRED_MSG);err.status=401;throw err;}
+  const r=await fetch(PREFIX+path,{...opts,credentials:'same-origin',headers:{
+    'Content-Type':'application/json','X-Prune-Client':'browser',...(opts.headers||{})}});
+  if(r.status===401){
+    if(!retried&&!loggedOut&&await renewBrowserSession())return api(path,opts,true);
+    markLoggedOut();
+    const err=new Error(SESSION_EXPIRED_MSG);err.status=401;throw err;
+  }
   const data=await r.json().catch(()=>({}));
-  if(!r.ok) throw new Error(data.error||data.detail||('HTTP '+r.status));
+  if(!r.ok){
+    const detail=typeof data.detail==='string'?data.detail:(data.detail!=null?JSON.stringify(data.detail):'');
+    const fallback=r.status===403?'Not authorized: admin session required.':'HTTP '+r.status;
+    const err=new Error(data.error||detail||fallback);err.status=r.status;throw err;
+  }
   return data;
 }
 
@@ -10736,11 +11148,12 @@ const fmt=n=>(n||0).toLocaleString();
 
 let currentRunId=null;
 function setBusy(b){
-  document.getElementById('btnPreview').disabled=b;
-  document.getElementById('btnExecute').disabled=b;
+  document.getElementById('btnPreview').disabled=b||loggedOut;
+  document.getElementById('btnExecute').disabled=b||loggedOut;
   const cancel=document.getElementById('btnCancel');
   cancel.style.display=b?'':'none';
-  if(b){cancel.disabled=false;cancel.textContent='Cancel';}
+  if(b){cancel.disabled=loggedOut;cancel.textContent='Cancel';}
+  if(loggedOut){const ok=document.getElementById('confirmOk');if(ok)ok.disabled=true;}
 }
 
 async function doCancel(){
@@ -10885,6 +11298,7 @@ async function exportDetails(button,exportButton){
 }
 
 async function pollRun(id){
+  if(loggedOut)return;
   try{
     const r=await api('/api/runs/'+id);
     const isPreview=r.mode==='preview';
@@ -10902,7 +11316,7 @@ async function pollRun(id){
       if(pre.textContent!==logText)pre.textContent=logText;
       if(atBottom)pre.scrollTop=pre.scrollHeight;
     }
-    if(r.status==='running'){setTimeout(()=>pollRun(id),1000);return;}
+    if(r.status==='running'){if(!loggedOut)setTimeout(()=>pollRun(id),1000);return;}
     setBusy(false);
     if(r.status==='cancelled'){
       msg(isPreview?'Preview cancelled.':'Run cancelled — anything already deleted was kept. Re-run to finish (safe, every write is idempotent).');
@@ -10912,7 +11326,7 @@ async function pollRun(id){
     }else{
       msg(r.status==='done'?'Run finished.':'Run failed — see log.');
     }
-  }catch(e){msg('Poll failed: '+e.message);showProgress(null);setBusy(false);}
+  }catch(e){msg(e&&(e.status===401||e.status===403)?e.message:'Poll failed: '+e.message);showProgress(null);setBusy(false);}
 }
 
 async function startRun(path,startMsg){
@@ -10934,6 +11348,7 @@ function doPreview(){
 }
 
 function doExecute(){
+  if(loggedOut)return;
   const modal=document.getElementById('confirmModal'),input=document.getElementById('confirmInput');
   const names=dangerousRows().map(row=>plainLabel(FIELDS[row.dataset.key]));
   const dangerBox=document.getElementById('confirmDanger');
@@ -10944,13 +11359,13 @@ function doExecute(){
 }
 function closeConfirm(){document.getElementById('confirmModal').hidden=true;document.getElementById('btnExecute').focus();}
 function confirmExecute(){
-  if(document.getElementById('confirmInput').value!=='DELETE')return;
+  if(loggedOut||document.getElementById('confirmInput').value!=='DELETE')return;
   closeConfirm();
   startRun('/api/execute','Starting run…');
 }
 function bindConfirm(){
   const input=document.getElementById('confirmInput');
-  input.addEventListener('input',()=>{document.getElementById('confirmOk').disabled=input.value!=='DELETE';});
+  input.addEventListener('input',()=>{document.getElementById('confirmOk').disabled=loggedOut||input.value!=='DELETE';});
   input.addEventListener('keydown',event=>{if(event.key==='Enter')confirmExecute();});
   document.getElementById('confirmOk').onclick=confirmExecute;
   document.getElementById('confirmCancel').onclick=closeConfirm;
@@ -10966,6 +11381,7 @@ function renderMeta(status){
 }
 
 async function initStatus(){
+  if(loggedOut)return;
   try{
     const s=await api('/api/status');
     renderMeta(s);
@@ -10973,12 +11389,12 @@ async function initStatus(){
     else if(s.running){
       document.getElementById('status').textContent='An automatic prune pass is currently running.';
       showProgress(s.progress||{},s.progress&&s.progress.mode);
-      setTimeout(initStatus,2000);
+      if(!loggedOut)setTimeout(initStatus,2000);
     }else{
       document.getElementById('status').textContent='';
       showProgress(null);
     }
-  }catch(e){}
+  }catch(e){msg(e&&e.message?e.message:String(e));}
 }
 
 build();
@@ -10991,8 +11407,8 @@ document.getElementById('btnPreview').onclick=doPreview;
 document.getElementById('btnExecute').onclick=doExecute;
 document.getElementById('btnCancel').onclick=doCancel;
 document.getElementById('dangerSummary').onclick=scrollToFirstDanger;
-if(!token)msg('No session token found — log in to Open WebUI in this browser first.');
-else initStatus();
+initActivityReporting();
+initStatus();
 </script>
 </body>
 </html>"""
