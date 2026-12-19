@@ -3,7 +3,7 @@ title: Vision Bridge
 author: Classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
-version: 1.1.2
+version: 1.1.3
 description: Let a text-only model handle images without core changes: strips each image in the request to a file-id marker (pair with the Vision Bridge tool for chat and Open Terminal images), or in describe mode swaps it for a text description.
 """
 
@@ -27,6 +27,7 @@ from open_webui.utils.files import get_image_base64_from_file_id
 log = logging.getLogger(__name__)
 
 _FILE_ID_RE = re.compile(r"/files/([^/]+)/content")
+_UNSENT_IMAGE_MARKER = "[Image attached — not sent to this model.]"
 
 
 def _file_id_of(url: str) -> Optional[str]:
@@ -58,8 +59,46 @@ async def _stored_image_message(chat_id: str, user) -> Optional[dict]:
     return None
 
 
-def _strip_images(content: list, strip_only: bool) -> str:
+def _preserve_parts(content: list) -> bool:
+    return any(
+        isinstance(part, dict) and (part.get("type") not in ("text", "image_url") or part.get("cache_control"))
+        for part in content
+    )
+
+
+def _image_marker(part: dict, strip_only: bool) -> str:
+    if not strip_only:
+        return _UNSENT_IMAGE_MARKER
+    # Only images still referenced by url have a file id: uploads are inlined by then.
+    fid = _file_id_of((part.get("image_url") or {}).get("url", ""))
+    return (
+        f'[Image attached — file_id: {fid}. Call analyze_image(file_id="{fid}", query="…") to inspect it.]'
+        if fid else '[Image attached. Call analyze_image(query="…") to inspect the most recent image.]'
+    )
+
+
+def _replace_images(content: list, texts_by_index: dict[int, str]) -> list:
+    result = []
+    for idx, part in enumerate(content):
+        if isinstance(part, dict) and part.get("type") == "image_url":
+            replacement = {"type": "text", "text": texts_by_index[idx]}
+            if part.get("cache_control"):
+                replacement["cache_control"] = part["cache_control"]
+            result.append(replacement)
+        else:
+            result.append(part)
+    return result
+
+
+def _strip_images(content: list, strip_only: bool) -> str | list:
     """Keep the text parts, replace each image with a marker the text-only model can read."""
+    if _preserve_parts(content):
+        replacements = {
+            idx: _image_marker(part, strip_only)
+            for idx, part in enumerate(content)
+            if isinstance(part, dict) and part.get("type") == "image_url"
+        }
+        return _replace_images(content, replacements)
     texts, markers = [], []
     for part in content:
         if not isinstance(part, dict):
@@ -67,15 +106,7 @@ def _strip_images(content: list, strip_only: bool) -> str:
         if part.get("type") == "text":
             texts.append(part.get("text", ""))
         elif part.get("type") == "image_url":
-            if not strip_only:
-                markers.append("[Image attached — not sent to this model.]")
-                continue
-            # Only images still referenced by url have a file id: uploads are inlined by then.
-            fid = _file_id_of((part.get("image_url") or {}).get("url", ""))
-            markers.append(
-                f'[Image attached — file_id: {fid}. Call analyze_image(file_id="{fid}", query="…") to inspect it.]'
-                if fid else '[Image attached. Call analyze_image(query="…") to inspect the most recent image.]'
-            )
+            markers.append(_image_marker(part, strip_only))
     return "\n\n".join([*(t for t in texts if t), *markers]).strip()
 
 
@@ -143,26 +174,30 @@ class Filter:
             if event_emitter:
                 await event_emitter({"type": "status", "data": {"description": text, "done": done}})
 
-        texts, data_urls, image_count = [], [], 0
-        for part in target["content"]:
+        texts, data_urls, image_indices, sent_indices = [], [], [], []
+        for idx, part in enumerate(target["content"]):
             if not isinstance(part, dict):
                 continue
             if part.get("type") == "text":
                 texts.append(part.get("text", ""))
             elif part.get("type") == "image_url":
-                image_count += 1
+                image_indices.append(idx)
                 url = (part.get("image_url") or {}).get("url", "")
                 if url.startswith("data:"):
                     data_urls.append(url)
+                    sent_indices.append(idx)
                 else:
                     fid = _file_id_of(url)
                     du = await get_image_base64_from_file_id(fid, user=user) if fid else None
                     if du:
                         data_urls.append(du)
+                        sent_indices.append(idx)
 
         data_urls = data_urls[: self.valves.max_images]
+        sent_indices = sent_indices[: self.valves.max_images]
         if not data_urls:
             return
+        preserve = _preserve_parts(target["content"])
 
         # Open WebUI's file list is for the model, not the saved message.
         file_context = texts.pop(0) if texts and texts[0].startswith("<attached_files>\n") else ""
@@ -180,15 +215,37 @@ class Filter:
         except Exception as e:
             log.exception("Vision Bridge analysis failed")
             # Keep the image: a failed analysis must not consume it.
-            target["content"] = file_context + f"{user_text}\n\n[image analysis failed: {e}]".strip()
+            if preserve:
+                replacements = {}
+                for idx in image_indices:
+                    if idx == sent_indices[0]:
+                        replacements[idx] = f"[image analysis failed: {e}]"
+                    elif idx in sent_indices:
+                        replacements[idx] = "[Image included in failed analysis above.]"
+                    else:
+                        replacements[idx] = _UNSENT_IMAGE_MARKER
+                target["content"] = _replace_images(target["content"], replacements)
+            else:
+                target["content"] = file_context + f"{user_text}\n\n[image analysis failed: {e}]".strip()
             await status("Image analysis failed", done=True)
             return
 
         merged = f"{user_text}\n\n[{self.valves.label}]\n{description}".strip()
-        skipped = image_count - len(data_urls)
+        skipped = len(image_indices) - len(data_urls)
         if skipped:
             merged += f"\n\n[{skipped} further image(s) attached — not sent to this model.]"
-        target["content"] = file_context + merged
+        if preserve:
+            replacements = {}
+            for idx in image_indices:
+                if idx == sent_indices[0]:
+                    replacements[idx] = f"[{self.valves.label}]\n{description}"
+                elif idx in sent_indices:
+                    replacements[idx] = "[Image included in description above.]"
+                else:
+                    replacements[idx] = _UNSENT_IMAGE_MARKER
+            target["content"] = _replace_images(target["content"], replacements)
+        else:
+            target["content"] = file_context + merged
         await status("Done", done=True)
 
         # Purge only when every image was described (_persist drops all of the message's images).

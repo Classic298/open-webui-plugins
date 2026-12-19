@@ -3,7 +3,7 @@ title: Vision Bridge
 author: Classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
-version: 1.1.1
+version: 1.1.2
 description: Let a text-only model inspect chat attachments (analyze_image) and Open Terminal files (analyze_terminal_image) on demand through a configured vision model; pair with the Vision Bridge filter so the image never reaches the text-only model.
 """
 
@@ -91,7 +91,7 @@ class Tools:
 
         data_url = await self._resolve(file_id.strip(), user, __chat_id__, __messages__)
         if not data_url:
-            return "No matching image found (it may have been deleted, or the file id is wrong)."
+            return "No matching image found (it may have been deleted, may exceed the server's maximum file size limit, may be inaccessible, or the file id may be wrong)."
 
         await status(f"Looking at the image with {self.valves.vision_model_id}…")
         try:
@@ -141,7 +141,10 @@ class Tools:
             return "This chat has no terminal with a read_file tool."
 
         await status(f"Reading {path} from the terminal…")
-        data_url, _ = await read_file["callable"](path=path)
+        result = await read_file["callable"](path=path)
+        if not isinstance(result, tuple) or len(result) != 2:
+            return f"The terminal did not return an image for {path}: {str(result)[:300]}"
+        data_url, _ = result
         if not isinstance(data_url, str) or not data_url.startswith("data:image/"):
             return f"The terminal did not return an image for {path}: {str(data_url)[:300]}"
 
