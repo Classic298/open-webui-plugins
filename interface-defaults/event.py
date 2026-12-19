@@ -3,7 +3,7 @@ title: Interface Defaults
 author: Classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
-version: 1.4.2
+version: 1.4.3
 required_open_webui_version: 0.11.3
 description: Companion to Open WebUI's Default Interface Settings page. Adds the two things that page has no button for - force every existing user onto the configured defaults, and factory-reset the whole instance - plus defaults for the user settings that page does not reach (notifications, keyboard shortcuts, memory, personal system prompt, speech/voice).
 """
@@ -96,7 +96,6 @@ NATIVE_INTERFACE_PATHS = (
     ("landingPageMode",),
     ("largeTextAsFile",),
     ("machineFileDisplay",),
-    ("machinePreviewAllowSameOrigin",),
     ("promptAutocomplete",),
     ("regenerateMenu",),
     ("renderMarkdownInAssistantMessages",),
@@ -119,7 +118,6 @@ NATIVE_INTERFACE_PATHS = (
     ("stylizedPdfExport",),
     ("temporaryChatByDefault",),
     ("terminalFileDisplay",),
-    ("terminalPreviewAllowSameOrigin",),
     ("textScale",),
     # Only the auto sub-key: the rest of `title` is not an interface option.
     ("title", "auto"),
@@ -153,6 +151,9 @@ RESET_ONLY_PATHS = (
     ("audio", "tts", "engine"),
     ("audio", "tts", "engineConfig"),
     ("audio", "tts", "defaultVoice"),
+    # Removed from Open WebUI in 0.14.2.
+    ("machinePreviewAllowSameOrigin",),
+    ("terminalPreviewAllowSameOrigin",),
 )
 
 USER_CHUNK = 100
@@ -336,7 +337,7 @@ class Event:
         desktop_notifications: bool = Field(
             default=False,
             title="Desktop Notifications",
-            description="`Settings → Notifications`. Browser notifications for finished responses. Users still grant the browser permission themselves.",
+            description="`Settings → Notifications`. Browser notifications for finished responses. Users still grant the browser permission themselves. On Open WebUI 0.14.1+, the switch displays as off in any browser that has not granted notification permission yet (unless running inside Tether), even though the stored setting is on.",
         )
         notification_sound: bool = Field(
             default=True,

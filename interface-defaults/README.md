@@ -59,7 +59,7 @@ Open WebUI keeps instance defaults in one config row (`ui.default_interface_sett
 | **Reset All Users to Factory** | One-shot. Clears every interface setting from every user. |
 | **Bulk Write Rate** | Users per second for either pass. Lower is gentler on the database, `0` runs flat out. |
 | **🔔 Notifications** | |
-| Desktop Notifications | Browser notifications for finished responses. Users still grant the browser permission themselves. |
+| Desktop Notifications | Browser notifications for finished responses. Users still grant the browser permission themselves. On Open WebUI 0.14.1+, the switch displays as off in any browser that has not granted notification permission yet (unless running inside Tether), even though the stored setting is on. |
 | Notification Sound | Sound with in-app toast notifications. |
 | Notification Sound While Tab Focused | Sound even while the tab is in the foreground. Open WebUI has no toggle for this anywhere. |
 | **💬 Interaction** | |

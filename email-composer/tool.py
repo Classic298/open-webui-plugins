@@ -3,7 +3,7 @@ title: Email Composer
 author: Classic298
 author_url: https://github.com/Classic298
 funding_url: https://github.com/Classic298
-version: 1.1.2
+version: 1.1.3
 description: Renders composed emails as interactive Rich UI cards with rich text editing, markdown auto-conversion, To/CC/BCC chips, priority badges, copy, download .eml, mailto, autosave, and word count. Requires 'iframe Sandbox Allow Same Origin' in Settings > Preferences (Settings > Interface on Open WebUI 0.13.5 and older) for autosave and for matching the Open WebUI theme (all other features work without it). Note: mailto is plain text only and may truncate long emails; use Download .eml for formatted or long emails.
 """
 
@@ -86,6 +86,7 @@ EMAIL_CARD_HTML = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
 :root {
+  color-scheme: light;
   --bg: transparent;
   --card: #ffffff;
   --border: #e5e7eb;
@@ -111,6 +112,7 @@ EMAIL_CARD_HTML = r"""<!DOCTYPE html>
   --toolbar-active: rgba(99,102,241,0.12);
 }
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --card: #1a1b26;
   --border: #2a2b3d;
   --border-light: #252636;

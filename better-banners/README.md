@@ -87,7 +87,7 @@ On the new chat screen this is expected. Open WebUI shows its own banners there.
 <details>
 <summary><b>An edit took a while to show up</b></summary>
 
-Live updates ride on Open WebUI's WebSocket connection. With `ENABLE_WEBSOCKET_SUPPORT` turned off, or several workers without Redis, a tab catches up at its next resync (5 minutes by default) or when you switch back to it.
+Live updates ride on Open WebUI's WebSocket connection. If `ENABLE_WEBSOCKET_SUPPORT` is turned off, if the connection falls back to polling or if you run several workers without Redis, a tab catches up at its next resync (5 minutes by default) or when you switch back to it.
 </details>
 
 <details>
