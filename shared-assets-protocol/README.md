@@ -38,6 +38,8 @@ This protocol fixes that. Each plugin hands its piece of code (a "fragment") to 
 
 The list lives in the memory of each Open WebUI process. With several containers or workers, each one serves the fragments of the plugins it has loaded.
 
+Open WebUI loads `/static/loader.js` and `/static/custom.css` with `crossorigin="use-credentials"`. Starting in Open WebUI 0.14.3, setting `CORS_ALLOW_ORIGIN` to `*` no longer allows credentials, so cross-origin frontend and backend deployments must list explicit origins.
+
 ## How to use it
 
 1. Copy everything in [`shared_assets.py`](shared_assets.py) into your plugin **byte for byte**. Do not reformat it and do not rename anything. Every plugin ships the same copy, and whichever copy runs serves everybody.
